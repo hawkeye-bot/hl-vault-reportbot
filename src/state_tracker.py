@@ -13,8 +13,23 @@ class VaultState:
     sell_coverage_gap_streak: int = 0
     first_entry_price: dict[str, float] = field(default_factory=dict)
     order_numbers: dict[int, int] = field(default_factory=dict)
+    # Mirrors first_entry_price/order_numbers/liquidation_warned/
+    # sell_coverage_warned/sell_coverage_gap_streak, but for USER_ADDRESS's
+    # own direct perp trading (not through the vault) - a separate trading
+    # bot on the same account, tracked independently since it's an
+    # unrelated position.
+    account_first_entry_price: dict[str, float] = field(default_factory=dict)
+    account_order_numbers: dict[int, int] = field(default_factory=dict)
+    account_liquidation_warned: bool = False
+    account_sell_coverage_warned: bool = False
+    account_sell_coverage_gap_streak: int = 0
     single_buy_order_since: dict[str, float] = field(default_factory=dict)
     unstuck_episode_fills: dict[str, list[list[dict]]] = field(default_factory=dict)
+    # Mirrors single_buy_order_since/unstuck_episode_fills - this account's
+    # own perp trading bot runs the same auto-unstuck mechanism as the
+    # vault's, on its own ladder/episodes.
+    account_single_buy_order_since: dict[str, float] = field(default_factory=dict)
+    account_unstuck_episode_fills: dict[str, list[list[dict]]] = field(default_factory=dict)
     # Running weighted-average-cost accumulator for the user's own HYPE spot
     # holding (see update_cost_basis) - cached in-process across /account
     # calls rather than replaying this depositor's full fill history every
@@ -24,8 +39,14 @@ class VaultState:
     hype_spot_synced_until_ms: int = 0
     # Set by /config's "update vault/user address" button to "vault" or
     # "user" while awaiting the next plain-text message as the new address
-    # (see main.py's handle_config_reply); None the rest of the time.
+    # (see main.py's handle_config_reply); None the rest of the time. Also
+    # used for the other /config updates ("heartbeat", "heartbeat_fast",
+    # "quiet_start", "quiet_end").
     pending_config_update: str | None = None
+    # Holds the quiet-hours start value entered in the "quiet_start" step
+    # while awaiting the matching "quiet_end" step (see handle_config_reply);
+    # None the rest of the time.
+    pending_quiet_hours_start: int | None = None
 
 
 def _pair(coin: str) -> str:
@@ -295,8 +316,15 @@ def format_fill(
     first_entry_price: float | None = None,
     stuck_hours: float | None = None,
     order_number: int | None = None,
+    source: str | None = None,
 ) -> str:
     """Format one or more partial fills of the same order as a single message.
+
+    `source`, if given (e.g. "Vault"/"Perps"), is prepended to the bold
+    header - this function is shared by the vault's passivbot-driven fills
+    and USER_ADDRESS's own direct perp trading, which are otherwise
+    unrelated positions reported in separate messages, so the header is the
+    one place that needs to say which this is.
 
     Exposure % is relative to the whole vault; the dollar PnL is scaled down to
     this user's share of it, since the vault pools multiple followers.
@@ -401,6 +429,8 @@ def format_fill(
         header = "Sell order filled (loss)"
     else:
         header = "Sell order filled"
+    if source:
+        header = f"{source} — {header}"
     return f"<b>{header}</b>\n{table}"
 
 
@@ -635,6 +665,71 @@ def format_position_status(
         rows.append(("Vault equity", f"${vault_value:,.2f}"))
     if fraction is not None:
         rows.append(("Funding", "$0.00 (0.00%)"))
+    rows.append(("Symbol", _pair(pending_entry_coin) if pending_entry_coin else ""))
+    rows.append(("Current price", ""))
+    rows.append(("Entry price", ""))
+    return format_table(rows)
+
+
+def format_account_position_status(
+    asset_positions: list[dict],
+    account_value: float | None,
+    sell_price_by_coin: dict[str, float] | None = None,
+    pending_entry_coin: str | None = None,
+) -> str:
+    """List open positions on USER_ADDRESS's own perp account directly (not
+    the vault) - a separate trading bot on this same account, which runs a
+    DCA ladder closely resembling the vault's. Unlike format_position_status,
+    there's no depositor/pool split to scale down (this is the account's own
+    capital, not shared with other followers), so `account_value` alone is
+    both the exposure-% denominator and the dollar PnL/funding figures shown
+    - no `fraction` multiplication needed, and no separate "vault equity"
+    row, since it'd just repeat "Equity" with a different label.
+    """
+    sell_price_by_coin = sell_price_by_coin or {}
+    tables = []
+    for ap in asset_positions:
+        pos = ap.get("position", {})
+        coin = pos.get("coin")
+        size = float(pos.get("szi", 0) or 0)
+        if not coin or size == 0:
+            continue
+        side = "Long" if size > 0 else "Short"
+        notional = float(pos.get("positionValue", 0) or 0)
+        exposure_pct = f" ({notional / account_value * 100:.2f}%)" if account_value else ""
+
+        rows = []
+        pnl = float(pos.get("unrealizedPnl", 0) or 0)
+        sign = "+" if pnl >= 0 else "-"
+        pct_str = f" ({pnl / account_value * 100:+.2f}%)" if account_value else ""
+        rows.append(("PnL", f"{sign}${abs(pnl):,.2f}{pct_str}"))
+        if account_value is not None:
+            rows.append(("Equity", f"${account_value:,.2f}"))
+        rows.append(("Exposure", f"${notional:,.2f}{exposure_pct}"))
+        funding = -float((pos.get("cumFunding") or {}).get("sinceOpen", 0) or 0)
+        funding_sign = "+" if funding >= 0 else "-"
+        funding_pct_str = f" ({funding / account_value * 100:+.2f}%)" if account_value else ""
+        rows.append(("Funding", f"{funding_sign}${abs(funding):,.2f}{funding_pct_str}"))
+
+        current_price = notional / abs(size) if size else 0
+        entry_price = float(pos.get("entryPx", 0) or 0)
+        rows.append(("Symbol", f"{_pair(coin)} {side}"))
+        sell_price = sell_price_by_coin.get(coin)
+        if sell_price:
+            rows.append(("Sell price", f"${_format_price(sell_price)}"))
+        rows.append(("Current price", f"${_format_price(current_price)}"))
+        rows.append(("Entry price", f"${_format_price(entry_price)}"))
+
+        tables.append(format_table(rows))
+
+    if tables:
+        return "\n\n".join(tables)
+
+    rows = [("PnL", "$0.00 (0.00%)" if account_value else "$0.00")]
+    if account_value is not None:
+        rows.append(("Equity", f"${account_value:,.2f}"))
+    rows.append(("Exposure", "$0.00 (0.00%)" if account_value else "$0.00"))
+    rows.append(("Funding", "$0.00 (0.00%)" if account_value else "$0.00"))
     rows.append(("Symbol", _pair(pending_entry_coin) if pending_entry_coin else ""))
     rows.append(("Current price", ""))
     rows.append(("Entry price", ""))

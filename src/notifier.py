@@ -5,10 +5,9 @@ from datetime import datetime
 
 from telegram import Bot
 
-log = logging.getLogger(__name__)
+from src.config import QUIET_HOURS_END, QUIET_HOURS_START
 
-QUIET_HOURS_START = 23
-QUIET_HOURS_END = 6
+log = logging.getLogger(__name__)
 
 # Belt-and-suspenders on top of the Bot's own (usually ~5s) request timeouts:
 # if the underlying connection pool ever wedges (observed in practice - a
@@ -19,7 +18,8 @@ SEND_TIMEOUT_SECONDS = 20
 
 
 def _in_quiet_hours(now: datetime | None = None) -> bool:
-    """True between 23:00 and 06:00 local time, when non-critical messages are held."""
+    """True during the configured quiet-hours window (QUIET_HOURS_START-QUIET_HOURS_END,
+    local time), when non-critical messages are held."""
     hour = (now or datetime.now()).hour
     return hour >= QUIET_HOURS_START or hour < QUIET_HOURS_END
 

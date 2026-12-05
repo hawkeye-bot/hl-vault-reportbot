@@ -24,6 +24,8 @@ from src.config import (
     HEARTBEAT_INTERVAL_SECONDS,
     LIQUIDATION_WARN_THRESHOLD,
     POLL_INTERVAL_SECONDS,
+    QUIET_HOURS_END,
+    QUIET_HOURS_START,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     USER_ADDRESS,
@@ -39,6 +41,7 @@ from src.state_tracker import (
     fills_since_position_opened,
     find_position_open_price,
     find_sell_coverage_gap,
+    format_account_position_status,
     format_fill,
     format_open_orders,
     format_account_summary,
@@ -62,7 +65,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 BOT_KEYBOARD = ReplyKeyboardMarkup(
-    [["/status", "/account"], ["/config"]], resize_keyboard=True, is_persistent=True
+    [["/status", "/perpstatus"], ["/account", "/config"]], resize_keyboard=True, is_persistent=True
 )
 FIRST_ENTRY_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
 SELL_COVERAGE_GAP_STREAK_THRESHOLD = 3  # consecutive cycles before warning
@@ -139,6 +142,42 @@ def _update_order_numbers(
     state.order_numbers = assign_order_numbers(orders, state.order_numbers, historical_sizes)
 
 
+def _update_account_order_numbers(
+    client: HyperliquidClient,
+    state: VaultState,
+    perp_coin_names: set[str],
+    orders: list[dict],
+    positions: list[dict],
+) -> None:
+    """Same as _update_order_numbers, but for USER_ADDRESS's own direct perp
+    trading ("Perps") - its own order numbers (state.account_order_numbers),
+    calibrated from this account's own fill history (get_user_fills_since,
+    filtered to perp_coin_names to exclude spot activity) rather than the
+    vault's. The trading bot on this account runs a DCA ladder closely
+    resembling the vault's, so the same calibration logic applies as-is.
+    """
+    historical_sizes = {}
+    if needs_fresh_numbering(orders, state.account_order_numbers):
+        active_coins = set(_active_coins(positions))
+        lookback_fills = [
+            f
+            for f in client.get_user_fills_since(
+                int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS
+            )
+            if f.get("coin") in perp_coin_names
+        ]
+        coins = {
+            o.get("coin") for o in orders if o.get("side") == "B" and not o.get("reduceOnly")
+        }
+        historical_sizes = {
+            coin: historical_order_sizes(lookback_fills, coin) if coin in active_coins else []
+            for coin in coins
+        }
+    state.account_order_numbers = assign_order_numbers(
+        orders, state.account_order_numbers, historical_sizes
+    )
+
+
 def _entry_price_by_coin(positions: list[dict]) -> dict[str, float]:
     return {
         ap["position"]["coin"]: float(ap["position"].get("entryPx", 0) or 0)
@@ -162,6 +201,23 @@ def _update_single_buy_order_tracking(state: VaultState, orders: list[dict]) -> 
     for coin, count in counts.items():
         if count == 1:
             state.single_buy_order_since.setdefault(coin, now)
+
+
+def _update_account_single_buy_order_tracking(state: VaultState, orders: list[dict]) -> None:
+    """Same as _update_single_buy_order_tracking, but for USER_ADDRESS's own
+    direct perp trading ("Perps") - its own auto-unstuck mechanism applies
+    to this account's ladder too, so the same "how long down to one rung"
+    tracking (state.account_single_buy_order_since) feeds format_fill's
+    `stuck_hours` for this account's loss-realizing sells as well.
+    """
+    counts = buy_order_counts(orders)
+    now = time.monotonic()
+    for coin in list(state.account_single_buy_order_since):
+        if counts.get(coin) != 1:
+            state.account_single_buy_order_since.pop(coin, None)
+    for coin, count in counts.items():
+        if count == 1:
+            state.account_single_buy_order_since.setdefault(coin, now)
 
 
 def _sell_price_by_coin(orders: list[dict]) -> dict[str, float]:
@@ -287,6 +343,56 @@ async def _render_spot_chart(client: HyperliquidClient, token_name: str) -> byte
         return None
 
 
+async def _render_account_chart(
+    client: HyperliquidClient,
+    coin: str,
+    orders: list[dict],
+    order_numbers: dict[int, int],
+    entry_price_by_coin: dict[str, float] | None = None,
+) -> bytes | None:
+    """Chart for one of USER_ADDRESS's own direct perp positions ("Perps" -
+    a separate trading bot on this account, not the vault, but running a
+    DCA ladder closely resembling it). Identical to _render_chart's fills +
+    resting-order-lines + entry-price overlay, just sourced from this
+    account's own history (get_user_fills_since/`orders`/`order_numbers`
+    passed in by the caller - see _update_account_order_numbers) rather
+    than the vault's.
+    """
+    try:
+        candles = client.get_candles(coin, CHART_INTERVAL, CHART_LOOKBACK_MS)
+        recent_fills = client.get_user_fills_since(int(time.time() * 1000) - CHART_LOOKBACK_MS)
+        current_cycle_fills = fills_since_position_opened(recent_fills, coin)
+        buy_fills = [f for f in current_cycle_fills if f.get("side") == "B"]
+        sell_fills = [f for f in current_cycle_fills if f.get("side") == "A"]
+        open_buy_prices = {
+            order_numbers[o.get("oid")]: float(o.get("limitPx", 0) or 0)
+            for o in orders
+            if o.get("coin") == coin
+            and o.get("side") == "B"
+            and not o.get("reduceOnly")
+            and o.get("oid") in order_numbers
+        }
+        open_sell_prices = [
+            float(o.get("limitPx", 0) or 0)
+            for o in orders
+            if o.get("coin") == coin and o.get("side") == "A"
+        ]
+        entry_price = (entry_price_by_coin or {}).get(coin) or None
+        return render_candles(
+            candles,
+            coin,
+            CHART_INTERVAL,
+            buy_fills,
+            open_buy_prices,
+            open_sell_prices,
+            entry_price,
+            sell_fills,
+        )
+    except Exception as exc:
+        log.warning("Perps chart render failed for %s: %s", coin, exc)
+        return None
+
+
 async def _send_status(
     client: HyperliquidClient,
     text: str,
@@ -338,10 +444,56 @@ def _status_message(
     return text, positions, orders
 
 
+async def _send_account_status(
+    client: HyperliquidClient,
+    text: str,
+    positions: list[dict],
+    orders: list[dict],
+    order_numbers: dict[int, int],
+    send_text,
+    send_photo,
+) -> None:
+    """Same shape as _send_status, but for USER_ADDRESS's own direct perp
+    positions ("Perps") rather than the vault's.
+    """
+    coins = _active_coins(positions)
+    entry_price_by_coin = _entry_price_by_coin(positions)
+    chart = (
+        await _render_account_chart(client, coins[0], orders, order_numbers, entry_price_by_coin)
+        if coins
+        else None
+    )
+    if chart:
+        await send_photo(chart, text)
+    else:
+        await send_text(text)
+    for coin in coins[1:]:
+        extra = await _render_account_chart(client, coin, orders, order_numbers, entry_price_by_coin)
+        if extra:
+            await send_photo(extra, "")
+
+
+def _account_status_message(
+    title: str, client: HyperliquidClient, state: VaultState
+) -> tuple[str, list[dict], list[dict]]:
+    account_value = _vault_value(client.get_user_margin_summary())
+    positions = client.get_user_open_positions()
+    perp_coin_names = client.get_perp_coin_names()
+    orders = [o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names]
+    _update_account_order_numbers(client, state, perp_coin_names, orders, positions)
+    text = (
+        f"<b>{title}</b>\n"
+        f"{format_account_position_status(positions, account_value, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders))}\n\n"
+        f"<b>Open orders</b>\n"
+        f"{format_open_orders(orders, state.account_first_entry_price, state.account_order_numbers, account_value, account_value)}"
+    )
+    return text, positions, orders
+
+
 async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     client: HyperliquidClient = context.bot_data["client"]
     state: VaultState = context.bot_data["state"]
-    text, positions, orders = _status_message("Status", client, state)
+    text, positions, orders = _status_message("Vault Status", client, state)
 
     async def send_text(t: str) -> None:
         await update.message.reply_text(t, parse_mode="HTML", reply_markup=BOT_KEYBOARD)
@@ -357,6 +509,33 @@ async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TY
 
     await _send_status(
         client, text, positions, orders, state.order_numbers, send_text, send_photo
+    )
+
+
+async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Status for USER_ADDRESS's own direct perp trading ("Perps") - the
+    counterpart to /status, which is about the vault. A separate command/
+    button rather than folding into /status, since these are two unrelated
+    positions and the user wants to be able to request either on its own.
+    """
+    client: HyperliquidClient = context.bot_data["client"]
+    state: VaultState = context.bot_data["state"]
+    text, positions, orders = _account_status_message("Perps Status", client, state)
+
+    async def send_text(t: str) -> None:
+        await update.message.reply_text(t, parse_mode="HTML", reply_markup=BOT_KEYBOARD)
+
+    async def send_photo(photo: bytes, caption: str) -> None:
+        await update.message.reply_photo(
+            photo,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=BOT_KEYBOARD,
+            show_caption_above_media=True,
+        )
+
+    await _send_account_status(
+        client, text, positions, orders, state.account_order_numbers, send_text, send_photo
     )
 
 
@@ -477,6 +656,20 @@ def _config_menu_markup() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("Update vault address", callback_data="config:vault")],
             [InlineKeyboardButton("Show user address", callback_data="config:show_user")],
             [InlineKeyboardButton("Update user address", callback_data="config:user")],
+            [InlineKeyboardButton("Show heartbeat interval", callback_data="config:show_heartbeat")],
+            [InlineKeyboardButton("Update heartbeat interval", callback_data="config:heartbeat")],
+            [
+                InlineKeyboardButton(
+                    "Show fast heartbeat interval", callback_data="config:show_heartbeat_fast"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "Update fast heartbeat interval", callback_data="config:heartbeat_fast"
+                )
+            ],
+            [InlineKeyboardButton("Show quiet hours", callback_data="config:show_quiet_hours")],
+            [InlineKeyboardButton("Update quiet hours", callback_data="config:quiet_start")],
         ]
     )
 
@@ -485,15 +678,17 @@ async def handle_config_command(update: Update, context: ContextTypes.DEFAULT_TY
     """Entry point for the configuration submenu: an inline keyboard (not
     the persistent reply keyboard, since these are one-off actions rather
     than something to keep on hand) offering a restart, read-only lookups
-    of the vault/user address currently being monitored (just the live
-    VAULT_ADDRESS/USER_ADDRESS constants - no restart needed, nothing to
-    persist), and updates to either address. Both address updates are
+    of the vault/user address, heartbeat intervals, and quiet-hours window
+    currently in effect (just the live constants - no restart needed,
+    nothing to persist), and updates to any of those. Every update is
     persisted to .env (set_key, so the rest of the file is left untouched)
-    and take effect by restarting the process - this bot has no in-process
+    and takes effect by restarting the process - this bot has no in-process
     path to safely swap the vault/user identity every other piece of state
     (order_numbers, first_entry_price, the HYPE cost-basis cache, etc.) is
     keyed to, so a fresh process picking up the new .env values on startup
-    is far simpler and more robust than trying to hot-swap all of that.
+    is far simpler and more robust than trying to hot-swap all of that; the
+    heartbeat/quiet-hours settings piggyback on the same restart mechanism
+    for consistency even though nothing else actually depends on them.
     """
     await update.message.reply_text(
         "<b>Configuration</b>",
@@ -530,18 +725,58 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
                 [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
             ),
         )
+    elif action == "show_heartbeat":
+        await query.edit_message_text(
+            f"Heartbeat interval: <code>{HEARTBEAT_INTERVAL_SECONDS}</code> seconds",
+            parse_mode="HTML",
+            reply_markup=_config_menu_markup(),
+        )
+    elif action == "show_heartbeat_fast":
+        await query.edit_message_text(
+            f"Fast heartbeat interval: <code>{HEARTBEAT_FAST_INTERVAL_SECONDS}</code> seconds",
+            parse_mode="HTML",
+            reply_markup=_config_menu_markup(),
+        )
+    elif action == "show_quiet_hours":
+        await query.edit_message_text(
+            f"Quiet hours: <code>{QUIET_HOURS_START:02d}:00-{QUIET_HOURS_END:02d}:00</code> local time",
+            parse_mode="HTML",
+            reply_markup=_config_menu_markup(),
+        )
+    elif action in ("heartbeat", "heartbeat_fast"):
+        state.pending_config_update = action
+        label = "normal" if action == "heartbeat" else "fast"
+        await query.edit_message_text(
+            f"Send the new {label} heartbeat interval in seconds.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
+            ),
+        )
+    elif action == "quiet_start":
+        state.pending_config_update = action
+        await query.edit_message_text(
+            "Send the quiet-hours start hour (0-23, local time).",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
+            ),
+        )
     elif action == "cancel":
         state.pending_config_update = None
+        state.pending_quiet_hours_start = None
         await query.edit_message_text("Cancelled.")
 
 
 async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Catches the plain-text address a user sends after tapping "Update
-    vault/user address" - an ad-hoc pending-flag flow (state.pending_config_update)
-    rather than a full ConversationHandler, since this bot only ever talks
-    to one chat and doesn't need general-purpose multi-step conversation
-    tracking. A no-op whenever nothing is pending, so it doesn't interfere
-    with any other message.
+    """Catches the plain-text value a user sends after tapping one of
+    /config's "Update ..." buttons (vault/user address, either heartbeat
+    interval, or the quiet-hours window) - an ad-hoc pending-flag flow
+    (state.pending_config_update) rather than a full ConversationHandler,
+    since this bot only ever talks to one chat and doesn't need
+    general-purpose multi-step conversation tracking. Quiet hours needs two
+    values, so "quiet_start" transitions straight to "quiet_end" instead of
+    restarting after the first reply - state.pending_quiet_hours_start holds
+    the start value in between. A no-op whenever nothing is pending, so it
+    doesn't interfere with any other message.
     """
     if not _is_authorized(update):
         return
@@ -550,27 +785,79 @@ async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not pending:
         return
 
-    address = (update.message.text or "").strip()
-    if not _ADDRESS_RE.match(address):
+    text = (update.message.text or "").strip()
+    cancel_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
+    )
+
+    if pending in ("vault", "user"):
+        if not _ADDRESS_RE.match(text):
+            await update.message.reply_text(
+                "That doesn't look like a valid address (expected 0x followed by 40 hex characters)."
+                " Send it again, or tap Cancel above."
+            )
+            return
+        key = "VAULT_ADDRESS" if pending == "vault" else "USER_ADDRESS"
+        set_key(find_dotenv(), key, text)
+        state.pending_config_update = None
         await update.message.reply_text(
-            "That doesn't look like a valid address (expected 0x followed by 40 hex characters)."
-            " Send it again, or tap Cancel above."
+            f"{key} updated. Restarting bot to apply it...", reply_markup=BOT_KEYBOARD
         )
+        context.bot_data["shutdown_event"].set()
         return
 
-    key = "VAULT_ADDRESS" if pending == "vault" else "USER_ADDRESS"
-    set_key(find_dotenv(), key, address)
-    state.pending_config_update = None
-    await update.message.reply_text(
-        f"{key} updated. Restarting bot to apply it...", reply_markup=BOT_KEYBOARD
-    )
-    context.bot_data["shutdown_event"].set()
+    if pending in ("heartbeat", "heartbeat_fast"):
+        if not text.isdigit() or int(text) <= 0:
+            await update.message.reply_text(
+                "That doesn't look like a valid number of seconds (expected a positive integer)."
+                " Send it again, or tap Cancel above."
+            )
+            return
+        key = (
+            "HEARTBEAT_INTERVAL_SECONDS"
+            if pending == "heartbeat"
+            else "HEARTBEAT_FAST_INTERVAL_SECONDS"
+        )
+        set_key(find_dotenv(), key, text)
+        state.pending_config_update = None
+        await update.message.reply_text(
+            f"{key} updated. Restarting bot to apply it...", reply_markup=BOT_KEYBOARD
+        )
+        context.bot_data["shutdown_event"].set()
+        return
+
+    if pending in ("quiet_start", "quiet_end"):
+        if not text.lstrip("-").isdigit() or not (0 <= int(text) <= 23):
+            await update.message.reply_text(
+                "That doesn't look like a valid hour (expected an integer from 0 to 23)."
+                " Send it again, or tap Cancel above."
+            )
+            return
+        hour = int(text)
+        if pending == "quiet_start":
+            state.pending_quiet_hours_start = hour
+            state.pending_config_update = "quiet_end"
+            await update.message.reply_text(
+                "Send the quiet-hours end hour (0-23, local time).", reply_markup=cancel_markup
+            )
+            return
+        set_key(find_dotenv(), "QUIET_HOURS_START", str(state.pending_quiet_hours_start))
+        set_key(find_dotenv(), "QUIET_HOURS_END", str(hour))
+        state.pending_config_update = None
+        state.pending_quiet_hours_start = None
+        await update.message.reply_text(
+            "Quiet hours updated. Restarting bot to apply it...", reply_markup=BOT_KEYBOARD
+        )
+        context.bot_data["shutdown_event"].set()
+        return
 
 
 async def poll_loop(
     client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState, shutdown_event: asyncio.Event
 ) -> None:
     last_fill_time_ms = int(time.time() * 1000)
+    last_user_fill_time_ms = int(time.time() * 1000)
+    perp_coin_names = client.get_perp_coin_names()
 
     log.info("Starting vault monitor for %s", VAULT_ADDRESS)
     startup_positions = client.get_open_positions()
@@ -619,9 +906,63 @@ async def poll_loop(
         startup_equity,
     )
     await notifier.send(
-        f"<b>Monitor started</b>\n{tracking_table}\n\n"
+        f"<b>Vault monitor started</b>\n{tracking_table}\n\n"
         f"{format_position_status(startup_positions, startup_vault_value, startup_equity, _sell_price_by_coin(startup_open_orders), _pending_entry_coin(startup_positions, startup_open_orders))}\n\n"
         f"<b>Open orders</b>\n{startup_orders}",
+        reply_markup=BOT_KEYBOARD,
+    )
+
+    # Same startup seeding as above, but for USER_ADDRESS's own direct perp
+    # positions ("Perps") - a separate trading bot on this account, running
+    # a DCA ladder closely resembling the vault's, unrelated to the vault
+    # itself. user_fills_by_time returns both perp and spot fills with no
+    # asset-class field, so this is filtered to perp_coin_names to exclude
+    # spot fills (e.g. HYPE DCA).
+    startup_account_positions = client.get_user_open_positions()
+    startup_account_value = _vault_value(client.get_user_margin_summary())
+    lookback_user_fills = [
+        f for f in client.get_user_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
+        if f.get("coin") in perp_coin_names
+    ]
+    for ap in startup_account_positions:
+        pos = ap.get("position", {})
+        coin = pos.get("coin")
+        if not coin or float(pos.get("szi", 0) or 0) == 0:
+            continue
+        open_price = find_position_open_price(lookback_user_fills, coin)
+        state.account_first_entry_price[coin] = (
+            open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
+        )
+
+    startup_account_open_orders = [
+        o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
+    ]
+    startup_account_coins = {
+        o.get("coin")
+        for o in startup_account_open_orders
+        if o.get("side") == "B" and not o.get("reduceOnly")
+    }
+    startup_account_active_coins = set(_active_coins(startup_account_positions))
+    startup_account_historical_sizes = {
+        coin: historical_order_sizes(lookback_user_fills, coin)
+        if coin in startup_account_active_coins
+        else []
+        for coin in startup_account_coins
+    }
+    state.account_order_numbers = assign_order_numbers(
+        startup_account_open_orders, state.account_order_numbers, startup_account_historical_sizes
+    )
+    startup_account_orders = format_open_orders(
+        startup_account_open_orders,
+        state.account_first_entry_price,
+        state.account_order_numbers,
+        startup_account_value,
+        startup_account_value,
+    )
+    await notifier.send(
+        f"<b>Perps monitor started</b>\n"
+        f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
+        f"<b>Open orders</b>\n{startup_account_orders}",
         reply_markup=BOT_KEYBOARD,
     )
     _sd_notify("READY=1")
@@ -653,7 +994,7 @@ async def poll_loop(
                     if equity is not None:
                         rows.append(("Equity", f"${equity:,.2f}"))
                     await notifier.send(
-                        f"<b>Liquidation warning</b>\n{format_table(rows)}", force=True
+                        f"<b>Vault Liquidation warning</b>\n{format_table(rows)}", force=True
                     )
                     state.liquidation_warned = True
                 elif ratio >= LIQUIDATION_WARN_THRESHOLD:
@@ -696,6 +1037,7 @@ async def poll_loop(
                     state.first_entry_price.get(coin),
                     stuck_hours,
                     order_number,
+                    source="Vault",
                 )
                 episode = state.unstuck_episode_fills.get(coin)
                 if episode and len(episode) > 1:
@@ -733,6 +1075,117 @@ async def poll_loop(
             if unseen:
                 last_fill_time_ms = int(time.time() * 1000)
 
+            # Same fill handling, but for USER_ADDRESS's own direct perp
+            # trading ("Perps") - a separate trading bot on this account,
+            # running a DCA ladder closely resembling the vault's, reported
+            # in its own messages (format_fill's `source` marker) rather
+            # than mixed in with the vault's.
+            account_margin = client.get_user_margin_summary()
+            account_value = _vault_value(account_margin)
+
+            # Same liquidation warning as the vault's, scoped to this
+            # account's own margin ratio and equity.
+            account_margin_ratio_str = account_margin.get("marginRatio")
+            if account_margin_ratio_str is not None:
+                account_ratio = float(account_margin_ratio_str)
+                if account_ratio < LIQUIDATION_WARN_THRESHOLD and not state.account_liquidation_warned:
+                    rows = [
+                        ("Margin ratio", f"{account_ratio:.1%}"),
+                        ("Threshold", f"{LIQUIDATION_WARN_THRESHOLD:.1%}"),
+                    ]
+                    if account_value is not None:
+                        rows.append(("Equity", f"${account_value:,.2f}"))
+                    await notifier.send(
+                        f"<b>Perps Liquidation warning</b>\n{format_table(rows)}", force=True
+                    )
+                    state.account_liquidation_warned = True
+                elif account_ratio >= LIQUIDATION_WARN_THRESHOLD:
+                    state.account_liquidation_warned = False
+
+            account_orders = [
+                o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
+            ]
+            account_positions = client.get_user_open_positions()
+            prior_account_order_numbers = dict(state.account_order_numbers)
+            _update_account_order_numbers(
+                client, state, perp_coin_names, account_orders, account_positions
+            )
+            _update_account_single_buy_order_tracking(state, account_orders)
+            account_entry_price_by_coin = _entry_price_by_coin(account_positions)
+            new_user_fills = [
+                f
+                for f in client.get_user_fills_since(last_user_fill_time_ms)
+                if f.get("coin") in perp_coin_names
+            ]
+            unseen_user = [
+                f for f in new_user_fills if f.get("hash") not in state.seen_fill_hashes
+            ]
+            unseen_user.sort(key=lambda f: f.get("time", 0))
+            for group in group_fills_by_order(unseen_user):
+                for fill in group:
+                    state.seen_fill_hashes.add(fill.get("hash"))
+                coin = group[0].get("coin")
+
+                if group[0].get("side") == "B" and float(group[0].get("startPosition", 0) or 0) == 0:
+                    state.account_first_entry_price[coin] = float(group[0].get("px", 0) or 0)
+
+                account_order_number = prior_account_order_numbers.get(group[0].get("oid"))
+
+                account_stuck_since = state.account_single_buy_order_since.get(coin)
+                account_stuck_hours = (
+                    (time.monotonic() - account_stuck_since) / 3600
+                    if account_stuck_since
+                    else None
+                )
+
+                # Same auto-unstuck episode tracking as the vault's - this
+                # account's own bot runs the same mechanism.
+                if (
+                    is_loss_realizing_sell(group)
+                    and coin not in state.account_unstuck_episode_fills
+                ):
+                    state.account_unstuck_episode_fills[coin] = []
+                if coin in state.account_unstuck_episode_fills:
+                    state.account_unstuck_episode_fills[coin].append(group)
+
+                msg = format_fill(
+                    group,
+                    account_value,
+                    account_value,
+                    account_entry_price_by_coin.get(coin),
+                    state.account_first_entry_price.get(coin),
+                    stuck_hours=account_stuck_hours,
+                    order_number=account_order_number,
+                    source="Perps",
+                )
+                account_episode = state.account_unstuck_episode_fills.get(coin)
+                if account_episode and len(account_episode) > 1:
+                    msg += (
+                        f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(account_episode)}"
+                    )
+
+                if group[0].get("side") == "B":
+                    msg += (
+                        f"\n\n<b>Open orders</b>\n"
+                        f"{format_open_orders(account_orders, state.account_first_entry_price, state.account_order_numbers, account_value, account_value)}"
+                    )
+
+                chart = await _render_account_chart(
+                    client, coin, account_orders, state.account_order_numbers, account_entry_price_by_coin
+                )
+
+                log.info("Perps fill: %s", msg)
+                if chart:
+                    await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
+                else:
+                    await notifier.send(msg, force=True)
+
+                if position_after_fills(group) == 0:
+                    state.account_first_entry_price.pop(coin, None)
+                    state.account_unstuck_episode_fills.pop(coin, None)
+            if unseen_user:
+                last_user_fill_time_ms = int(time.time() * 1000)
+
             # A long position whose resting sell orders don't add up to its full
             # size can mean the vault's trading bot is offline or stuck (e.g. a
             # DCA fill grew the position but the old sell order was never
@@ -757,11 +1210,36 @@ async def poll_loop(
                 and not state.sell_coverage_warned
             ):
                 await notifier.send(
-                    f"🚨 <b>Sell order mismatch</b>\n{format_sell_coverage_gap(gap)}\n"
+                    f"🚨 <b>Vault Sell order mismatch</b>\n{format_sell_coverage_gap(gap)}\n"
                     f"<i>The bot trading this vault may be offline.</i>",
                     force=True,
                 )
                 state.sell_coverage_warned = True
+
+            # Same sell-coverage-gap check as the vault's, scoped to this
+            # account's own positions/orders - skipped for a cycle in which
+            # any of this account's own fills just happened, for the same
+            # reason as the vault's (the trading bot needs a moment to
+            # resize orders after a fill).
+            account_gap = find_sell_coverage_gap(account_positions, account_orders)
+            account_should_warn = account_gap is not None and not unseen_user
+            if account_should_warn:
+                state.account_sell_coverage_gap_streak += 1
+            else:
+                state.account_sell_coverage_gap_streak = 0
+                state.account_sell_coverage_warned = False
+
+            if (
+                account_should_warn
+                and state.account_sell_coverage_gap_streak >= SELL_COVERAGE_GAP_STREAK_THRESHOLD
+                and not state.account_sell_coverage_warned
+            ):
+                await notifier.send(
+                    f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap)}\n"
+                    f"<i>The bot trading this account's perps may be offline.</i>",
+                    force=True,
+                )
+                state.account_sell_coverage_warned = True
 
             # Heartbeat: prove we're still alive if nothing else has posted in a
             # while. Runs on a shorter interval whenever some coin's DCA ladder
@@ -775,7 +1253,7 @@ async def poll_loop(
             silence = time.monotonic() - notifier.last_sent_at
             if silence >= heartbeat_interval:
                 heartbeat_text = (
-                    f"<b>Heartbeat</b>\n"
+                    f"<b>Vault Heartbeat</b>\n"
                     f"{format_position_status(positions, vault_value, equity, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders))}\n\n"
                     f"<b>Open orders</b>\n"
                     f"{format_open_orders(orders, state.first_entry_price, state.order_numbers, vault_value, equity)}"
@@ -786,6 +1264,26 @@ async def poll_loop(
                     positions,
                     orders,
                     state.order_numbers,
+                    notifier.send,
+                    functools.partial(notifier.send_photo, caption_above=True),
+                )
+
+                # Same heartbeat, same shared silence timer (one liveness
+                # proof for the whole bot process), but for USER_ADDRESS's
+                # own direct perp trading ("Perps") - a separate message, so
+                # it's clear at a glance which position each one is about.
+                account_heartbeat_text = (
+                    f"<b>Perps Heartbeat</b>\n"
+                    f"{format_account_position_status(account_positions, account_value, _sell_price_by_coin(account_orders), _pending_entry_coin(account_positions, account_orders))}\n\n"
+                    f"<b>Open orders</b>\n"
+                    f"{format_open_orders(account_orders, state.account_first_entry_price, state.account_order_numbers, account_value, account_value)}"
+                )
+                await _send_account_status(
+                    client,
+                    account_heartbeat_text,
+                    account_positions,
+                    account_orders,
+                    state.account_order_numbers,
                     notifier.send,
                     functools.partial(notifier.send_photo, caption_above=True),
                 )
@@ -826,6 +1324,13 @@ async def run() -> None:
     application.add_handler(
         CommandHandler(
             "status", handle_status_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "perpstatus",
+            handle_perp_status_command,
+            filters=filters.Chat(int(TELEGRAM_CHAT_ID)),
         )
     )
     application.add_handler(

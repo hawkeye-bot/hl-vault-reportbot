@@ -38,6 +38,38 @@ class HyperliquidClient:
     def get_open_orders(self) -> list[dict]:
         return self.info.open_orders(self.vault_address)
 
+    def get_user_margin_summary(self) -> dict:
+        """Margin summary for USER_ADDRESS's own perp account (direct
+        trading on this account, not through the vault) - "accountValue"
+        here is this account's own perp equity, unrelated to the vault's
+        pooled capital `get_margin_summary` reports."""
+        state = self.info.user_state(self.user_address)
+        return state.get("marginSummary", {})
+
+    def get_user_open_positions(self) -> list[dict]:
+        """Open perp positions on USER_ADDRESS's own account directly, as
+        opposed to `get_open_positions`, which is the vault's."""
+        state = self.info.user_state(self.user_address)
+        return state.get("assetPositions", [])
+
+    def get_user_open_orders(self) -> list[dict]:
+        """Resting orders on USER_ADDRESS's own account directly, as
+        opposed to `get_open_orders`, which is the vault's. Like
+        `get_user_fills_since`, this can include spot orders alongside
+        perp ones with no explicit asset-class field - callers should
+        filter to `get_perp_coin_names()` the same way fills are filtered.
+        """
+        return self.info.open_orders(self.user_address)
+
+    def get_perp_coin_names(self) -> set[str]:
+        """Every coin traded on the perp market. `user_fills_by_time` for
+        USER_ADDRESS returns both perp and spot fills with no explicit
+        asset-class field - this is how a perp fill is told apart from a
+        spot one (whose "coin" is an internal spot pair name instead, e.g.
+        "@107"), since this set only ever contains perp coin names.
+        """
+        return {a["name"] for a in self.info.meta()["universe"]}
+
     def get_candles(self, coin: str, interval: str, lookback_ms: int) -> list[dict]:
         end = int(time.time() * 1000)
         return self.info.candles_snapshot(coin, interval, end - lookback_ms, end)
