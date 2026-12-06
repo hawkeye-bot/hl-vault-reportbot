@@ -315,7 +315,6 @@ def format_fill(
     entry_price: float | None = None,
     first_entry_price: float | None = None,
     stuck_hours: float | None = None,
-    order_number: int | None = None,
     source: str | None = None,
 ) -> str:
     """Format one or more partial fills of the same order as a single message.
@@ -331,9 +330,7 @@ def format_fill(
 
     Buys report exposure added/now plus Distance (from the price that first
     opened the position, not the blended average, which shifts with every
-    DCA) and a fill count, plus an "Order #" row (the rung this order held
-    in format_open_orders/assign_order_numbers, if it's still known) so
-    it's clear which rung just filled. Sells instead report either that the
+    DCA) and a fill count. Sells instead report either that the
     position was closed (plus the resulting equity)
     or, for a partial sell, the exposure still remaining - "exposure added"
     reads oddly negative for a sell - and omit Distance/Fills as noise once
@@ -408,8 +405,6 @@ def format_fill(
         rows.append(("Equity", f"${equity:,.2f}"))
 
     rows.append(("Symbol", f"{_pair(coin)} {action}"))
-    if is_buy and order_number:
-        rows.append(("Order #", str(order_number)))
     rows.append(("Price", f"${_format_price(vwap)}"))
     if entry_price:
         rows.append(("Entry price", f"${_format_price(entry_price)}"))
@@ -835,21 +830,21 @@ def assign_order_numbers(
 def format_open_orders(
     orders: list[dict],
     first_entry_price_by_coin: dict[str, float] | None = None,
-    order_numbers: dict[int, int] | None = None,
     vault_value: float | None = None,
     equity: float | None = None,
 ) -> str:
     """List resting buy orders (the DCA ladder) - sell orders are shown via
     format_position_status's "Sell price" row instead. Distance is measured
     from the fill that first opened the position (mirrors format_fill's
-    convention). Numbered via order_numbers (see assign_order_numbers).
+    convention). Not numbered - rung numbers (still used for the chart's
+    order-line labels, see assign_order_numbers) were too often off to be
+    worth showing in the table.
 
     Includes a coin with no open position right now if it has a resting
     order - passivbot places a fresh re-entry order the moment a position
     closes, so a "flat" coin can still have exactly one order sitting on
     the exchange. Distance is blank for it (no first_entry_price yet, since
-    nothing's opened) and it's numbered #1 (see _update_order_numbers) since
-    it's the start of a new cycle, not a continuation of the last one.
+    nothing's opened).
 
     A single table, no coin column: this vault only ever has orders for one
     coin at a time - either a full ladder for an open position, or (while
@@ -871,7 +866,6 @@ def format_open_orders(
     if not buy_orders:
         return "No open orders"
     first_entry_price_by_coin = first_entry_price_by_coin or {}
-    order_numbers = order_numbers or {}
     fraction = _fraction(vault_value, equity)
 
     rows = []
@@ -888,10 +882,8 @@ def format_open_orders(
             f"{(price - distance_ref) / distance_ref * 100:+.2f}%" if distance_ref else ""
         )
 
-        number = order_numbers.get(o.get("oid"))
         rows.append(
             [
-                str(number) if number else "",
                 f"${_format_price(price)}",
                 value_str,
                 exposure_str,
@@ -901,6 +893,6 @@ def format_open_orders(
 
     total_exposure_str = f"{total_notional / vault_value * 100:.2f}%" if vault_value else ""
     total_value_str = f"${total_notional * fraction:,.0f}" if fraction is not None else "n/a"
-    footer = ["", "", total_value_str, total_exposure_str, ""]
+    footer = ["", total_value_str, total_exposure_str, ""]
 
-    return format_grid(["#", "Price", "Val", "Exp", "Dist."], rows, footer)
+    return format_grid(["Price", "Val", "Exp", "Dist."], rows, footer)

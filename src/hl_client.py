@@ -20,6 +20,12 @@ class HyperliquidClient:
         state = self.info.user_state(self.vault_address)
         return state.get("marginSummary", {})
 
+    def get_maintenance_margin(self) -> float:
+        """The vault's cross maintenance margin requirement - the equity
+        floor below which its positions get liquidated."""
+        state = self.info.user_state(self.vault_address)
+        return float(state.get("crossMaintenanceMarginUsed", 0) or 0)
+
     def get_open_positions(self) -> list[dict]:
         state = self.info.user_state(self.vault_address)
         return state.get("assetPositions", [])
@@ -45,6 +51,38 @@ class HyperliquidClient:
         pooled capital `get_margin_summary` reports."""
         state = self.info.user_state(self.user_address)
         return state.get("marginSummary", {})
+
+    def get_user_maintenance_margin(self) -> float:
+        """`get_maintenance_margin`'s counterpart for USER_ADDRESS's own
+        perp positions."""
+        state = self.info.user_state(self.user_address)
+        return float(state.get("crossMaintenanceMarginUsed", 0) or 0)
+
+    def get_user_account_equity(self) -> float | None:
+        """USER_ADDRESS's real equity backing its own perp trading: spot
+        USDC `total` plus the open perp positions' unrealized PnL.
+
+        This account is in Hyperliquid's "unified account" mode, where a
+        single USDC balance collateralizes both spot and every cross perp
+        position, and Hyperliquid's own docs say the per-dex perp state
+        (`user_state`'s `marginSummary.accountValue`) is "not meaningful"
+        there - it only reflects the slice currently held for perp margin
+        (it tracks spot USDC's `hold`), so using it as the denominator
+        inflated every Perps %-figure several times over. Spot USDC
+        `total` is the whole shared collateral pool; it's assumed not to
+        already include unrealized perp PnL (undocumented), so that's
+        added on top.
+        """
+        usdc = next(
+            (b for b in self.get_spot_balances() if b.get("coin") == "USDC"), None
+        )
+        if usdc is None:
+            return None
+        unrealized = sum(
+            float(ap.get("position", {}).get("unrealizedPnl", 0) or 0)
+            for ap in self.get_user_open_positions()
+        )
+        return float(usdc.get("total", 0) or 0) + unrealized
 
     def get_user_open_positions(self) -> list[dict]:
         """Open perp positions on USER_ADDRESS's own account directly, as

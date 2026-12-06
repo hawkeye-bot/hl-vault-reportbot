@@ -63,6 +63,9 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger(__name__)
+# httpx logs every request URL at INFO, and Telegram's Bot API puts the bot
+# token in the URL path - keep it out of the journal.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_KEYBOARD = ReplyKeyboardMarkup(
     [["/status", "/perpstatus"], ["/account", "/config"]], resize_keyboard=True, is_persistent=True
@@ -96,6 +99,18 @@ def _sd_notify(message: str) -> None:
 def _vault_value(margin: dict) -> float | None:
     account_value = margin.get("accountValue")
     return float(account_value) if account_value else None
+
+
+def _margin_buffer(maintenance_margin: float, account_value: float | None) -> float | None:
+    """Share of equity still above the maintenance-margin floor: 1.0 with
+    no positions, 0.0 at the point of liquidation. Hyperliquid's API has no
+    ready-made margin-ratio field (its UI's "margin ratio" is the inverse,
+    maintenance / equity, liquidating at 100%), so this is derived from
+    `crossMaintenanceMarginUsed`; lower = closer to liquidation, matching
+    LIQUIDATION_WARN_THRESHOLD's "warn below" semantics."""
+    if not account_value or account_value <= 0:
+        return None
+    return 1 - maintenance_margin / account_value
 
 
 def _user_equity(details: dict) -> float | None:
@@ -439,7 +454,7 @@ def _status_message(
         f"<b>{title}</b>\n"
         f"{format_position_status(positions, vault_value, equity, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders))}\n\n"
         f"<b>Open orders</b>\n"
-        f"{format_open_orders(orders, state.first_entry_price, state.order_numbers, vault_value, equity)}"
+        f"{format_open_orders(orders, state.first_entry_price, vault_value, equity)}"
     )
     return text, positions, orders
 
@@ -476,7 +491,7 @@ async def _send_account_status(
 def _account_status_message(
     title: str, client: HyperliquidClient, state: VaultState
 ) -> tuple[str, list[dict], list[dict]]:
-    account_value = _vault_value(client.get_user_margin_summary())
+    account_value = client.get_user_account_equity()
     positions = client.get_user_open_positions()
     perp_coin_names = client.get_perp_coin_names()
     orders = [o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names]
@@ -485,7 +500,7 @@ def _account_status_message(
         f"<b>{title}</b>\n"
         f"{format_account_position_status(positions, account_value, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders))}\n\n"
         f"<b>Open orders</b>\n"
-        f"{format_open_orders(orders, state.account_first_entry_price, state.account_order_numbers, account_value, account_value)}"
+        f"{format_open_orders(orders, state.account_first_entry_price, account_value, account_value)}"
     )
     return text, positions, orders
 
@@ -901,7 +916,6 @@ async def poll_loop(
     startup_orders = format_open_orders(
         startup_open_orders,
         state.first_entry_price,
-        state.order_numbers,
         startup_vault_value,
         startup_equity,
     )
@@ -919,7 +933,7 @@ async def poll_loop(
     # asset-class field, so this is filtered to perp_coin_names to exclude
     # spot fills (e.g. HYPE DCA).
     startup_account_positions = client.get_user_open_positions()
-    startup_account_value = _vault_value(client.get_user_margin_summary())
+    startup_account_value = client.get_user_account_equity()
     lookback_user_fills = [
         f for f in client.get_user_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
         if f.get("coin") in perp_coin_names
@@ -955,7 +969,6 @@ async def poll_loop(
     startup_account_orders = format_open_orders(
         startup_account_open_orders,
         state.account_first_entry_price,
-        state.account_order_numbers,
         startup_account_value,
         startup_account_value,
     )
@@ -974,21 +987,15 @@ async def poll_loop(
             equity = _user_equity(client.get_vault_details())
             orders = client.get_open_orders()
             positions = client.get_open_positions()
-            # A filled order is already gone from `orders` by the time we see
-            # it, so it won't be in the numbers _update_order_numbers is about
-            # to (re)compute - snapshot the prior numbering first so a fill
-            # message can still report which rung just filled.
-            prior_order_numbers = dict(state.order_numbers)
             _update_order_numbers(client, state, orders, positions)
             _update_single_buy_order_tracking(state, orders)
 
             # Liquidation warning
-            margin_ratio_str = margin.get("marginRatio")
-            if margin_ratio_str is not None:
-                ratio = float(margin_ratio_str)
+            ratio = _margin_buffer(client.get_maintenance_margin(), vault_value)
+            if ratio is not None:
                 if ratio < LIQUIDATION_WARN_THRESHOLD and not state.liquidation_warned:
                     rows = [
-                        ("Margin ratio", f"{ratio:.1%}"),
+                        ("Margin buffer", f"{ratio:.1%}"),
                         ("Threshold", f"{LIQUIDATION_WARN_THRESHOLD:.1%}"),
                     ]
                     if equity is not None:
@@ -1019,7 +1026,6 @@ async def poll_loop(
 
                 stuck_since = state.single_buy_order_since.get(coin)
                 stuck_hours = (time.monotonic() - stuck_since) / 3600 if stuck_since else None
-                order_number = prior_order_numbers.get(group[0].get("oid"))
 
                 # Once a coin's first loss-realizing sell shows up, keep every
                 # fill since (any side) so later messages can show the full
@@ -1036,7 +1042,6 @@ async def poll_loop(
                     entry_price_by_coin.get(coin),
                     state.first_entry_price.get(coin),
                     stuck_hours,
-                    order_number,
                     source="Vault",
                 )
                 episode = state.unstuck_episode_fills.get(coin)
@@ -1051,7 +1056,7 @@ async def poll_loop(
                 if group[0].get("side") == "B":
                     msg += (
                         f"\n\n<b>Open orders</b>\n"
-                        f"{format_open_orders(orders, state.first_entry_price, state.order_numbers, vault_value, equity)}"
+                        f"{format_open_orders(orders, state.first_entry_price, vault_value, equity)}"
                     )
 
                 # A chart gives a feel for what the market's been doing
@@ -1080,17 +1085,17 @@ async def poll_loop(
             # running a DCA ladder closely resembling the vault's, reported
             # in its own messages (format_fill's `source` marker) rather
             # than mixed in with the vault's.
-            account_margin = client.get_user_margin_summary()
-            account_value = _vault_value(account_margin)
+            # Equity from the unified-account USDC pool, not the perp
+            # margin summary's accountValue - see get_user_account_equity.
+            account_value = client.get_user_account_equity()
 
             # Same liquidation warning as the vault's, scoped to this
-            # account's own margin ratio and equity.
-            account_margin_ratio_str = account_margin.get("marginRatio")
-            if account_margin_ratio_str is not None:
-                account_ratio = float(account_margin_ratio_str)
+            # account's own maintenance margin and equity.
+            account_ratio = _margin_buffer(client.get_user_maintenance_margin(), account_value)
+            if account_ratio is not None:
                 if account_ratio < LIQUIDATION_WARN_THRESHOLD and not state.account_liquidation_warned:
                     rows = [
-                        ("Margin ratio", f"{account_ratio:.1%}"),
+                        ("Margin buffer", f"{account_ratio:.1%}"),
                         ("Threshold", f"{LIQUIDATION_WARN_THRESHOLD:.1%}"),
                     ]
                     if account_value is not None:
@@ -1106,7 +1111,6 @@ async def poll_loop(
                 o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
             ]
             account_positions = client.get_user_open_positions()
-            prior_account_order_numbers = dict(state.account_order_numbers)
             _update_account_order_numbers(
                 client, state, perp_coin_names, account_orders, account_positions
             )
@@ -1128,8 +1132,6 @@ async def poll_loop(
 
                 if group[0].get("side") == "B" and float(group[0].get("startPosition", 0) or 0) == 0:
                     state.account_first_entry_price[coin] = float(group[0].get("px", 0) or 0)
-
-                account_order_number = prior_account_order_numbers.get(group[0].get("oid"))
 
                 account_stuck_since = state.account_single_buy_order_since.get(coin)
                 account_stuck_hours = (
@@ -1155,7 +1157,6 @@ async def poll_loop(
                     account_entry_price_by_coin.get(coin),
                     state.account_first_entry_price.get(coin),
                     stuck_hours=account_stuck_hours,
-                    order_number=account_order_number,
                     source="Perps",
                 )
                 account_episode = state.account_unstuck_episode_fills.get(coin)
@@ -1167,7 +1168,7 @@ async def poll_loop(
                 if group[0].get("side") == "B":
                     msg += (
                         f"\n\n<b>Open orders</b>\n"
-                        f"{format_open_orders(account_orders, state.account_first_entry_price, state.account_order_numbers, account_value, account_value)}"
+                        f"{format_open_orders(account_orders, state.account_first_entry_price, account_value, account_value)}"
                     )
 
                 chart = await _render_account_chart(
@@ -1256,7 +1257,7 @@ async def poll_loop(
                     f"<b>Vault Heartbeat</b>\n"
                     f"{format_position_status(positions, vault_value, equity, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders))}\n\n"
                     f"<b>Open orders</b>\n"
-                    f"{format_open_orders(orders, state.first_entry_price, state.order_numbers, vault_value, equity)}"
+                    f"{format_open_orders(orders, state.first_entry_price, vault_value, equity)}"
                 )
                 await _send_status(
                     client,
@@ -1276,7 +1277,7 @@ async def poll_loop(
                     f"<b>Perps Heartbeat</b>\n"
                     f"{format_account_position_status(account_positions, account_value, _sell_price_by_coin(account_orders), _pending_entry_coin(account_positions, account_orders))}\n\n"
                     f"<b>Open orders</b>\n"
-                    f"{format_open_orders(account_orders, state.account_first_entry_price, state.account_order_numbers, account_value, account_value)}"
+                    f"{format_open_orders(account_orders, state.account_first_entry_price, account_value, account_value)}"
                 )
                 await _send_account_status(
                     client,
