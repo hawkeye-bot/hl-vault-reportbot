@@ -975,6 +975,7 @@ async def poll_loop(
     )
     await notifier.send(
         f"<b>Perps monitor started</b>\n"
+        f"{format_table([('Tracking', USER_ADDRESS)])}\n\n"
         f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
         f"<b>Open orders</b>\n{startup_account_orders}",
         reply_markup=BOT_KEYBOARD,
