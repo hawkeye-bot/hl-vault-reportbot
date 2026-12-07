@@ -731,6 +731,97 @@ def format_account_position_status(
     return format_table(rows)
 
 
+def summary_rows(
+    asset_positions: list[dict],
+    orders: list[dict],
+    equity: float | None,
+    exposure_base: float | None,
+    fraction: float | None = 1.0,
+) -> list[tuple[str, str]]:
+    """Compact at-a-glance rows for one side (vault or perps) of the combined
+    heartbeat - just enough to tell whether anything needs attention, with
+    /vault and /perps as the place to go for full detail.
+
+    `exposure_base` is the exposure-% denominator (the whole vault's value
+    for the vault, the account's own equity for perps) and `fraction` scales
+    dollar figures down to this depositor's share (1.0 for perps, where it's
+    all the account's own capital) - same conventions as
+    format_position_status/format_account_position_status.
+
+    Per open position: PnL, exposure, current price, and how far price is
+    from the take-profit sell and from the next DCA buy (plus how many buy
+    rungs are left) - the two distances that say which way the ladder is
+    heading. Flat: just "Flat", plus the resting re-entry order if any.
+    """
+    rows: list[tuple[str, str]] = []
+    if equity is not None:
+        rows.append(("Equity", f"${equity:,.2f}"))
+
+    buys_by_coin: dict[str, list[float]] = {}
+    sells_by_coin: dict[str, list[float]] = {}
+    for o in orders:
+        coin = o.get("coin")
+        price = float(o.get("limitPx", 0) or 0)
+        if o.get("side") == "B" and not o.get("reduceOnly"):
+            buys_by_coin.setdefault(coin, []).append(price)
+        elif o.get("side") == "A":
+            sells_by_coin.setdefault(coin, []).append(price)
+
+    open_coins = set()
+    for ap in asset_positions:
+        pos = ap.get("position", {})
+        coin = pos.get("coin")
+        size = float(pos.get("szi", 0) or 0)
+        if not coin or size == 0:
+            continue
+        open_coins.add(coin)
+        side = "Long" if size > 0 else "Short"
+        notional = float(pos.get("positionValue", 0) or 0)
+        current_price = notional / abs(size)
+
+        rows.append(("Position", f"{coin} {side}"))
+        if fraction is not None:
+            pnl = float(pos.get("unrealizedPnl", 0) or 0) * fraction
+            sign = "+" if pnl >= 0 else "-"
+            pct_str = f" ({pnl / equity * 100:+.2f}%)" if equity else ""
+            rows.append(("PnL", f"{sign}${abs(pnl):,.2f}{pct_str}"))
+            exposure_pct = f" ({notional / exposure_base * 100:.1f}%)" if exposure_base else ""
+            rows.append(("Exposure", f"${notional * fraction:,.0f}{exposure_pct}"))
+        rows.append(("Price", f"${_format_price(current_price)}"))
+
+        sells = sells_by_coin.get(coin)
+        if sells and current_price:
+            rows.append(("To sell", f"{(min(sells) - current_price) / current_price * 100:+.2f}%"))
+        buys = buys_by_coin.get(coin, [])
+        if buys and current_price:
+            rows.append(
+                (
+                    "Next buy",
+                    f"{(max(buys) - current_price) / current_price * 100:+.2f}% ({len(buys)} left)",
+                )
+            )
+        else:
+            rows.append(("Next buy", "none left"))
+
+    if not open_coins:
+        rows.append(("Position", "Flat"))
+        for coin, buys in buys_by_coin.items():
+            if coin not in open_coins:
+                rows.append(("Re-entry", f"{coin} @ ${_format_price(max(buys))}"))
+                break
+    return rows
+
+
+def format_combined_summary(
+    vault_rows: list[tuple[str, str]], perps_rows: list[tuple[str, str]]
+) -> str:
+    """One table holding both summary_rows sections, so their columns line
+    up, with a rule between the two.
+    """
+    rows = [("VAULT", "")] + vault_rows + [("PERPS", "")] + perps_rows
+    return format_table(rows, section_breaks={len(vault_rows) + 1})
+
+
 def needs_fresh_numbering(orders: list[dict], remembered: dict[int, int]) -> bool:
     """True if some resting buy order isn't in `remembered` yet, meaning
     assign_order_numbers will need historical order sizes to calibrate a

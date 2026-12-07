@@ -1,5 +1,4 @@
 import asyncio
-import functools
 import logging
 import os
 import re
@@ -45,6 +44,7 @@ from src.state_tracker import (
     format_fill,
     format_open_orders,
     format_account_summary,
+    format_combined_summary,
     format_position_status,
     format_sell_coverage_gap,
     format_table,
@@ -55,6 +55,7 @@ from src.state_tracker import (
     is_loss_realizing_sell,
     needs_fresh_numbering,
     position_after_fills,
+    summary_rows,
     update_cost_basis,
 )
 
@@ -68,7 +69,7 @@ log = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_KEYBOARD = ReplyKeyboardMarkup(
-    [["/status", "/perpstatus"], ["/account", "/config"]], resize_keyboard=True, is_persistent=True
+    [["/vault", "/perps"], ["/account", "/config"]], resize_keyboard=True, is_persistent=True
 )
 FIRST_ENTRY_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
 SELL_COVERAGE_GAP_STREAK_THRESHOLD = 3  # consecutive cycles before warning
@@ -529,8 +530,8 @@ async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Status for USER_ADDRESS's own direct perp trading ("Perps") - the
-    counterpart to /status, which is about the vault. A separate command/
-    button rather than folding into /status, since these are two unrelated
+    counterpart to /vault, which is about the vault. A separate command/
+    button rather than folding into /vault, since these are two unrelated
     positions and the user wants to be able to request either on its own.
     """
     client: HyperliquidClient = context.bot_data["client"]
@@ -600,7 +601,7 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
     vault, net Hyperliquid "Earn" (lending) value, non-dust spot balances
     (each just their $ value), and PnL per period - plus a HYPE/USDC spot
     chart attached as the message's photo, text above per the same
-    convention /status and the heartbeat use (unlike a buy fill's chart,
+    convention /vault and the heartbeat use (unlike a buy fill's chart,
     this isn't the point of the message, just context).
     """
     client: HyperliquidClient = context.bot_data["client"]
@@ -1049,7 +1050,7 @@ async def poll_loop(
                     msg += f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(episode)}"
 
                 # Buy fills also get the same "Open orders" table shown in
-                # /status/heartbeat, so it's clear what's still left in the
+                # /vault/heartbeat, so it's clear what's still left in the
                 # ladder right after one of its rungs just filled - `orders`
                 # already reflects the post-fill state (fetched fresh this
                 # cycle, after the fill happened on the exchange).
@@ -1244,49 +1245,28 @@ async def poll_loop(
 
             # Heartbeat: prove we're still alive if nothing else has posted in a
             # while. Runs on a shorter interval whenever some coin's DCA ladder
-            # is down to its last buy order, for closer monitoring near the end
-            # of a ladder.
+            # (vault or perps) is down to its last buy order, for closer
+            # monitoring near the end of a ladder. One combined, chart-less
+            # summary of both the vault and perps - /vault and /perps are
+            # there for the full tables and charts.
             heartbeat_interval = (
                 HEARTBEAT_FAST_INTERVAL_SECONDS
                 if has_single_buy_order_left(orders)
+                or has_single_buy_order_left(account_orders)
                 else HEARTBEAT_INTERVAL_SECONDS
             )
             silence = time.monotonic() - notifier.last_sent_at
             if silence >= heartbeat_interval:
-                heartbeat_text = (
-                    f"<b>Vault Heartbeat</b>\n"
-                    f"{format_position_status(positions, vault_value, equity, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders))}\n\n"
-                    f"<b>Open orders</b>\n"
-                    f"{format_open_orders(orders, state.first_entry_price, vault_value, equity)}"
+                vault_fraction = (
+                    equity / vault_value if vault_value and equity is not None else None
                 )
-                await _send_status(
-                    client,
-                    heartbeat_text,
-                    positions,
-                    orders,
-                    state.order_numbers,
-                    notifier.send,
-                    functools.partial(notifier.send_photo, caption_above=True),
+                summary = format_combined_summary(
+                    summary_rows(positions, orders, equity, vault_value, vault_fraction),
+                    summary_rows(account_positions, account_orders, account_value, account_value),
                 )
-
-                # Same heartbeat, same shared silence timer (one liveness
-                # proof for the whole bot process), but for USER_ADDRESS's
-                # own direct perp trading ("Perps") - a separate message, so
-                # it's clear at a glance which position each one is about.
-                account_heartbeat_text = (
-                    f"<b>Perps Heartbeat</b>\n"
-                    f"{format_account_position_status(account_positions, account_value, _sell_price_by_coin(account_orders), _pending_entry_coin(account_positions, account_orders))}\n\n"
-                    f"<b>Open orders</b>\n"
-                    f"{format_open_orders(account_orders, state.account_first_entry_price, account_value, account_value)}"
-                )
-                await _send_account_status(
-                    client,
-                    account_heartbeat_text,
-                    account_positions,
-                    account_orders,
-                    state.account_order_numbers,
-                    notifier.send,
-                    functools.partial(notifier.send_photo, caption_above=True),
+                await notifier.send(
+                    f"<b>Heartbeat</b>\n{summary}\n<i>/vault · /perps for details</i>",
+                    reply_markup=BOT_KEYBOARD,
                 )
 
         except Exception as exc:
@@ -1324,12 +1304,12 @@ async def run() -> None:
     application.bot_data["shutdown_event"] = shutdown_event
     application.add_handler(
         CommandHandler(
-            "status", handle_status_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
+            "vault", handle_status_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
         )
     )
     application.add_handler(
         CommandHandler(
-            "perpstatus",
+            "perps",
             handle_perp_status_command,
             filters=filters.Chat(int(TELEGRAM_CHAT_ID)),
         )
