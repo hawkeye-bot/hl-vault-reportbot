@@ -748,10 +748,9 @@ def summary_rows(
     all the account's own capital) - same conventions as
     format_position_status/format_account_position_status.
 
-    Per open position: PnL, exposure, current price, and how far price is
-    from the take-profit sell and from the next DCA buy (plus how many buy
-    rungs are left) - the two distances that say which way the ladder is
-    heading. Flat: just "Flat", plus the resting re-entry order if any.
+    Per open position: PnL, exposure, current price, average entry price,
+    the take-profit sell price, the next DCA buy price, and how many DCA buy
+    rungs are left. Flat: just "Flat", plus the resting re-entry order if any.
     """
     rows: list[tuple[str, str]] = []
     if equity is not None:
@@ -783,25 +782,23 @@ def summary_rows(
         if fraction is not None:
             pnl = float(pos.get("unrealizedPnl", 0) or 0) * fraction
             sign = "+" if pnl >= 0 else "-"
-            pct_str = f" ({pnl / equity * 100:+.2f}%)" if equity else ""
-            rows.append(("PnL", f"{sign}${abs(pnl):,.2f}{pct_str}"))
+            rows.append(("PnL", f"{sign}${abs(pnl):,.2f}"))
             exposure_pct = f" ({notional / exposure_base * 100:.1f}%)" if exposure_base else ""
             rows.append(("Exposure", f"${notional * fraction:,.0f}{exposure_pct}"))
         rows.append(("Price", f"${_format_price(current_price)}"))
+        entry_price = float(pos.get("entryPx", 0) or 0)
+        if entry_price:
+            rows.append(("Entry price", f"${_format_price(entry_price)}"))
 
         sells = sells_by_coin.get(coin)
-        if sells and current_price:
-            rows.append(("To sell", f"{(min(sells) - current_price) / current_price * 100:+.2f}%"))
+        if sells:
+            rows.append(("Sell price", f"${_format_price(min(sells))}"))
         buys = buys_by_coin.get(coin, [])
-        if buys and current_price:
-            rows.append(
-                (
-                    "Next buy",
-                    f"{(max(buys) - current_price) / current_price * 100:+.2f}% ({len(buys)} left)",
-                )
-            )
+        if buys:
+            rows.append(("Next buy", f"${_format_price(max(buys))}"))
+            rows.append(("DCAs left", str(len(buys))))
         else:
-            rows.append(("Next buy", "none left"))
+            rows.append(("DCAs left", "0"))
 
     if not open_coins:
         rows.append(("Position", "Flat"))
@@ -816,10 +813,10 @@ def format_combined_summary(
     vault_rows: list[tuple[str, str]], perps_rows: list[tuple[str, str]]
 ) -> str:
     """One table holding both summary_rows sections, so their columns line
-    up, with a rule between the two.
+    up, with a blank line between the two.
     """
-    rows = [("VAULT", "")] + vault_rows + [("PERPS", "")] + perps_rows
-    return format_table(rows, section_breaks={len(vault_rows) + 1})
+    rows = [("VAULT", "")] + vault_rows + [("", ""), ("PERPS", "")] + perps_rows
+    return format_table(rows)
 
 
 def needs_fresh_numbering(orders: list[dict], remembered: dict[int, int]) -> bool:

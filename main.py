@@ -1265,7 +1265,7 @@ async def poll_loop(
                     summary_rows(account_positions, account_orders, account_value, account_value),
                 )
                 await notifier.send(
-                    f"<b>Heartbeat</b>\n{summary}\n<i>/vault · /perps for details</i>",
+                    f"<b>Heartbeat</b>\n{summary}",
                     reply_markup=BOT_KEYBOARD,
                 )
 
