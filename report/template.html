@@ -8,6 +8,7 @@
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
 main{max-width:980px;margin:0 auto;padding:28px 18px 48px}
 h1{font-size:26px;margin:0 0 4px}h2{font-size:17px;margin:34px 0 4px}.sub{color:var(--mut);margin:0}
+#sub{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:10px}.period{display:inline-flex;align-items:center;gap:10px;background:var(--card);border-radius:999px;padding:6px 16px;color:var(--ink);font-size:17px}.period b{font-weight:650}.period .arrow{color:var(--mut)}.dur{font-size:14px}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:22px 0}
 .k{background:var(--card);border-radius:10px;padding:14px 16px}.k b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.k span{color:var(--mut);font-size:13px}
 .pos{color:var(--pos)}.neg{color:var(--neg)}
@@ -19,14 +20,14 @@ th,td{padding:7px 8px;text-align:right;border-bottom:1px solid var(--grid)}th:fi
 .note{color:var(--mut);font-size:13px;margin-top:28px}
 text{fill:var(--mut);font-size:11px}
 @page{size:A4;margin:14mm 12mm}
-@media print{main{zoom:.8}section,table{break-inside:avoid}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}main{max-width:none;padding:0}h2{break-after:avoid;margin-top:22px}.chart,.k,tr,.legend{break-inside:avoid}.tip{display:none!important}.kpis{grid-template-columns:repeat(4,1fr)}.note{break-inside:avoid;font-size:11.5px}}
+@media print{main{zoom:.8}section,table{break-inside:avoid}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}main{max-width:none;padding:0}h2{break-after:avoid;margin-top:22px}.chart,.k,tr,.legend{break-inside:avoid}.tip{display:none!important}.kpis{grid-template-columns:repeat(4,1fr)}.note{display:none}}
 </style></head><body><main>
 <h1>My results in a Hyperliquid vault</h1>
 <p class="sub" id="sub"></p>
 <div class="kpis" id="kpis"></div>
 
-<section><h2>Cumulative return</h2>
-<p class="sub">How much $100 put in on day one would have grown to, regardless of when I added or withdrew money (time-weighted).</p>
+<section><h2>Cumulative profit</h2>
+<p class="sub" id="c1desc"></p>
 <div class="chart" id="c1"></div></section>
 
 <section><h2>Principal I had deployed</h2>
@@ -49,7 +50,7 @@ text{fill:var(--mut);font-size:11px}
 const D=__DATA__;
 const $=s=>document.querySelector(s),pc=n=>(n>=0?'+':'')+n.toFixed(1)+'%',cls=n=>n>=0?'pos':'neg';
 const mlab=t=>new Date(t).toLocaleDateString('en-GB',{month:'short',year:'numeric',timeZone:'UTC'});
-$('#sub').textContent=`Following since ${D.startlabel} (about ${D.months_n} months) · data to ${D.endlabel}`;
+$('#sub').innerHTML=`<span class="period"><b>${D.startlabel}</b><span class="arrow">→</span><b>${D.endlabel}</b></span><span class="dur">${D.months_n} months</span>`;
 $('#kpis').innerHTML=[
 ['Time-weighted return',pc(D.twr),cls(D.twr),'since I started following'],
 ['Profit ÷ avg capital',pc(D.roc),cls(D.roc),'total profit vs. average capital deployed'],
@@ -61,7 +62,7 @@ $('#kpis').innerHTML=[
 ['Total value created',D.tvpi.toFixed(0)+'%','pos','cash returned plus vault value, as a share of money deposited (100% = break-even)']
 ].map(k=>`<div class="k"><span>${k[0]}</span><b class="${k[2]}">${k[1]}</b><span>${k[3]}</span></div>`).join('');
 function mk(id,W,H,m){const el=$(id);el.innerHTML=`<svg viewBox="0 0 ${W} ${H}"></svg><div class="tip"></div>`;return{el,svg:el.querySelector('svg'),tip:el.querySelector('.tip'),W,H,m}}
-function line(id,k,color,fmtv,label,step,H0){const c=mk(id,900,H0,{l:56,r:12,t:10,b:26});const {svg,W,H,m}=c;
+function line(id,k,color,fmtv,label,step,H0,ml,tipv,endl){tipv=tipv||fmtv;const c=mk(id,900,H0,{l:ml||56,r:12,t:10,b:26});const {svg,W,H,m}=c;
 const xs=D.series.map(d=>d[0]),x0=xs[0],x1=xs[xs.length-1],vals=D.series.map(d=>d[k]);
 const top=Math.max(...vals),st=top>150?50:25,ymax=Math.ceil(top/st)*st;
 const X=t=>m.l+(t-x0)/(x1-x0)*(W-m.l-m.r),Y=v=>H-m.b-v/ymax*(H-m.t-m.b);
@@ -70,16 +71,38 @@ const mo=new Date(x0);mo.setUTCDate(1);mo.setUTCMonth(mo.getUTCMonth()+1);
 for(let t=mo.getTime();t<x1;){const d=new Date(t);h+=`<text x="${X(t)}" y="${H-6}" text-anchor="middle">${d.toLocaleDateString('en-GB',{month:'short',timeZone:'UTC'})}</text>`;d.setUTCMonth(d.getUTCMonth()+1);t=d.getTime()}
 const pts=D.series.map(d=>X(d[0])+','+Y(d[k])).join('L');
 h+=`<path d="M${pts}L${X(x1)},${Y(0)}L${X(x0)},${Y(0)}Z" fill="${color}" opacity=".12"/><polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" points="${pts.replace(/L/g,' ')}"/>`;
+if(endl){const lv=vals[vals.length-1];h+=`<circle cx="${X(x1)}" cy="${Y(lv)}" r="4.5" fill="${color}" stroke="var(--bg)" stroke-width="2"/><text x="${X(x1)-10}" y="${Y(lv)-12}" text-anchor="end" style="fill:var(--ink);font-weight:600;font-size:13px">${tipv(lv)}</text>`}
 h+=`<line id="ch" y1="${m.t}" y2="${H-m.b}" stroke="var(--mut)" stroke-dasharray="3 3" style="display:none"/><circle id="d1" r="4.5" fill="${color}" stroke="var(--bg)" stroke-width="2" style="display:none"/><rect id="hit" x="${m.l}" y="0" width="${W-m.l-m.r}" height="${H}" fill="transparent"/>`;
 svg.innerHTML=h;const hit=svg.querySelector('#hit');
 hit.addEventListener('mousemove',e=>{const r=svg.getBoundingClientRect(),px=(e.clientX-r.left)/r.width*W,t=x0+(px-m.l)/(W-m.l-m.r)*(x1-x0);
 let b=0;for(let i=0;i<xs.length;i++)if(Math.abs(xs[i]-t)<Math.abs(xs[b]-t))b=i;const d=D.series[b];
 const ch=svg.querySelector('#ch');ch.setAttribute('x1',X(d[0]));ch.setAttribute('x2',X(d[0]));ch.style.display='';
 const dd=svg.querySelector('#d1');dd.setAttribute('cx',X(d[0]));dd.setAttribute('cy',Y(d[k]));dd.style.display='';
-c.tip.style.display='block';c.tip.innerHTML=`<b>${mlab(d[0])}</b><br>${label}: ${fmtv(d[k])}`;
+c.tip.style.display='block';c.tip.innerHTML=`<b>${mlab(d[0])}</b><br>${label}: ${tipv(d[k])}`;
 const L=(X(d[0])/W)*r.width;c.tip.style.left=(L>r.width/2?L-c.tip.offsetWidth-12:L+12)+'px';c.tip.style.top='10px'});
 hit.addEventListener('mouseleave',()=>{c.tip.style.display='none';svg.querySelector('#ch').style.display='none';svg.querySelector('#d1').style.display='none'});}
-line('#c1',1,'var(--eq)',v=>'+'+Math.round(v)+'%','Cumulative return',false,320);
+const BASE=10000,usd0=n=>Math.round(n).toLocaleString('en-US');
+$('#c1desc').textContent=`A fictive $${usd0(BASE)} put in on day one would by now have made $${usd0(BASE*D.series[D.series.length-1][1]/100)} of profit (+${D.series[D.series.length-1][1].toFixed(1)}%). It's time-weighted, so it doesn't depend on when I added or withdrew money.`;
+(()=>{const c=mk('#c1',900,320,{l:124,r:12,t:12,b:26});const {svg,W,H,m}=c,S=D.series;
+const x0=S[0][0],x1=S[S.length-1][0],V=S.map(r=>[r[0],r[1]]);
+const ymax=Math.ceil(Math.max(...V.map(v=>v[1]))/50)*50;
+const X=t=>m.l+(t-x0)/(x1-x0)*(W-m.l-m.r),Y=v=>H-m.b-v/ymax*(H-m.t-m.b);
+let h='';for(let v=0;v<=ymax;v+=50)h+=`<line x1="${m.l}" x2="${W-m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${m.l-8}" y="${Y(v)+4}" text-anchor="end">${v?'+$'+usd0(BASE*v/100)+' · +'+v+'%':'$0'}</text>`;
+const mo=new Date(x0);mo.setUTCDate(1);mo.setUTCMonth(mo.getUTCMonth()+1);
+for(let t=mo.getTime();t<x1;){const d=new Date(t);h+=`<text x="${X(t)}" y="${H-6}" text-anchor="middle">${d.toLocaleDateString('en-GB',{month:'short',timeZone:'UTC'})}</text>`;d.setUTCMonth(d.getUTCMonth()+1);t=d.getTime()}
+const pts=V.map(v=>X(v[0])+','+Y(v[1])).join('L');
+h+=`<path d="M${pts}L${X(x1)},${Y(0)}L${X(x0)},${Y(0)}Z" fill="var(--pos)" opacity=".18"/><polyline fill="none" stroke="var(--pos)" stroke-width="2.5" stroke-linejoin="round" points="${pts.replace(/L/g,' ')}"/>`;
+const lv=V[V.length-1][1];
+h+=`<circle cx="${X(x1)}" cy="${Y(lv)}" r="4.5" fill="var(--pos)" stroke="var(--bg)" stroke-width="2"/><text x="${X(x1)-10}" y="${Y(lv)-12}" text-anchor="end" style="fill:var(--ink);font-weight:600;font-size:13px">Profit +$${usd0(BASE*lv/100)} (+${lv.toFixed(1)}%)</text>`;
+h+=`<line id="ch" y1="${m.t}" y2="${H-m.b}" stroke="var(--mut)" stroke-dasharray="3 3" style="display:none"/><circle id="d1" r="4.5" fill="var(--pos)" stroke="var(--bg)" stroke-width="2" style="display:none"/><rect id="hit" x="${m.l}" y="0" width="${W-m.l-m.r}" height="${H}" fill="transparent"/>`;
+svg.innerHTML=h;const hit=svg.querySelector('#hit');
+hit.addEventListener('mousemove',e=>{const r=svg.getBoundingClientRect(),px=(e.clientX-r.left)/r.width*W,t=x0+(px-m.l)/(W-m.l-m.r)*(x1-x0);
+let b=0;for(let i=0;i<V.length;i++)if(Math.abs(V[i][0]-t)<Math.abs(V[b][0]-t))b=i;const d=V[b];
+const ch=svg.querySelector('#ch');ch.setAttribute('x1',X(d[0]));ch.setAttribute('x2',X(d[0]));ch.style.display='';
+const dd=svg.querySelector('#d1');dd.setAttribute('cx',X(d[0]));dd.setAttribute('cy',Y(d[1]));dd.style.display='';
+c.tip.style.display='block';c.tip.innerHTML=`<b>${mlab(d[0])}</b><br>Profit <span class="${cls(d[1])}">${d[1]>=0?'+':'-'}$${usd0(Math.abs(BASE*d[1]/100))} (${pc(d[1])})</span>`;
+const L=(X(d[0])/W)*r.width;c.tip.style.left=(L>r.width/2?L-c.tip.offsetWidth-12:L+12)+'px';c.tip.style.top='10px'});
+hit.addEventListener('mouseleave',()=>{c.tip.style.display='none';svg.querySelector('#ch').style.display='none';svg.querySelector('#d1').style.display='none'});})();
 line('#c3',2,'var(--cap)',v=>Math.round(v)+'%','Principal, share of peak',true,220);
 (()=>{const c=mk('#c4',900,320,{l:56,r:12,t:10,b:26});const {svg,W,H,m}=c,S=D.series;
 const x0=S[0][0],x1=S[S.length-1][0];
@@ -114,6 +137,6 @@ svg.innerHTML=h;
 svg.querySelectorAll('g').forEach(g=>{g.addEventListener('mousemove',e=>{const x=M[+g.dataset.i],r=svg.getBoundingClientRect();c.tip.style.display='block';
 c.tip.innerHTML=`<b>${x.label}${x.partial?' (to date)':''}</b><br>Capital at work ${x.cap.toFixed(0)}% of peak<br>Return ${pc(x.ret)}`;
 const L=(m.l+bw*(+g.dataset.i+.5))/W*r.width;c.tip.style.left=(L>r.width/2?L-c.tip.offsetWidth-20:L+20)+'px';c.tip.style.top='10px'});g.addEventListener('mouseleave',()=>c.tip.style.display='none')})})();
-$('#tbl').innerHTML=`<tr><th>Month</th><th>Principal deployed (% of peak)</th><th>Return on capital at work</th><th>Profit withdrawn (% of month's profit)</th></tr>`+D.months.map(x=>`<tr><td>${x.label}${x.partial?' *':''}</td><td>${x.prin}%</td><td class="${cls(x.ret)}">${x.ret>=0?'▲':'▼'} ${x.ret.toFixed(1)}%</td><td>${x.wd==null?'–':x.wd>150?'>150%':x.wd+'%'}</td></tr>`).join('');
+$('#tbl').innerHTML=`<tr><th>Month</th><th>Principal deployed (% of peak)</th><th>Return on capital at work</th><th>Profit withdrawn (% of month's profit)</th></tr>`+D.months.map(x=>`<tr><td>${x.label}${x.partial?' (to date)':''}</td><td>${x.prin}%</td><td class="${cls(x.ret)}">${x.ret>=0?'▲':'▼'} ${x.ret.toFixed(1)}%</td><td>${x.wd==null?'–':x.wd>150?'>150%':x.wd+'%'}</td></tr>`).join('');
 $('#note').innerHTML=`<b>How this is calculated.</b> Monthly return is profit divided by capital deployed (start-of-month equity plus each deposit or withdrawal weighted by days in the vault, the Modified Dietz method). Months are not annualised and don't add up to the headline figure. <br><br><b>Profit-first withdrawals.</b> I treat each withdrawal as profit up to the profit accumulated at that moment (equity minus remaining principal), and only the excess as principal coming back. Hyperliquid itself splits withdrawals pro-rata, so its own cost-basis figures differ. The vault's profit-share fee on withdrawals is deducted from banked profit. A small early-period deposit and its same-hour redeposit are ignored. <br><br><b>Sharpe ratio.</b> Average weekly return ÷ standard deviation of weekly returns × √52, risk-free rate 0%, computed on the vault's own value history, so it doesn't depend on the size or timing of my deposits. To avoid results that depend on which day a week starts, I average the ratio over seven weekly grids. The range is a 95% confidence interval, which is wide because there are only about ${D.nweeks} weekly observations. The BTC comparison uses the same weeks and the same method on BTC prices. Everything covers one ~${D.months_n}-month period in a single market regime, so read it as indicative, not as a long-run track record. <br><br><b>Drawdown.</b> Taken from the vault's full-resolution value history where available. Hyperliquid only provides finer-grained data for the most recent weeks, so shorter dips earlier in the period may be missed. The largest fall (about ${Math.abs(D.mdd).toFixed(0)}%) was a sharp one-day drop that recovered within days. <br><br>Figures are net of the leader's profit share. * = month in progress. Past performance is not a guide to future results, and this is not financial advice.`;
 </script></body></html>
