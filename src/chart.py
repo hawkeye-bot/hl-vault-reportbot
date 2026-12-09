@@ -27,14 +27,10 @@ _STYLE = mpf.make_mpf_style(
 )
 
 # Candle up/down colors above are about price direction; these are about
-# order side, and are deliberately the other way round per user preference.
-_BUY_COLOR = "#f85149"
-_SELL_COLOR = "#3fb950"
-# Fill triangles use the opposite mapping from the order lines above, per
-# user preference: buys are a green triangle below the candle, sells a red
-# triangle above it.
-_BUY_MARKER_COLOR = _SELL_COLOR
-_SELL_MARKER_COLOR = _BUY_COLOR
+# order side (fill triangles and resting-order lines alike): buy = green,
+# sell = red.
+_BUY_COLOR = "#3fb950"
+_SELL_COLOR = "#f85149"
 _CURRENT_PRICE_COLOR = "#f0883e"
 _ENTRY_PRICE_COLOR = "#58a6ff"
 
@@ -115,8 +111,8 @@ def render_candles(
     (deduped by oid, so an order that filled across several partials still
     gets just one marker), stacked outward when a candle has more than one
     fill of that side. `open_buy_prices` (rung number -> price, from
-    assign_order_numbers) draws dashed red lines labeled with the rung, and
-    `open_sell_prices` dashed green lines labeled "TP" - so the chart shows
+    assign_order_numbers) draws dashed green lines labeled with the rung, and
+    `open_sell_prices` dashed red lines labeled "TP" - so the chart shows
     where the ladder has already bought, where it's still resting, and
     where it'll take profit, without opening a separate app. The last
     candle's close is always drawn as a dotted orange "Now" line, and
@@ -140,9 +136,9 @@ def render_candles(
 
     addplots = []
     if buy_fills:
-        addplots += _fill_markers(buy_fills, df, "^", _BUY_MARKER_COLOR, df["Low"], -1)
+        addplots += _fill_markers(buy_fills, df, "^", _BUY_COLOR, df["Low"], -1)
     if sell_fills:
-        addplots += _fill_markers(sell_fills, df, "v", _SELL_MARKER_COLOR, df["High"], 1)
+        addplots += _fill_markers(sell_fills, df, "v", _SELL_COLOR, df["High"], 1)
 
     hlines_prices: list[float] = []
     hlines_colors: list[str] = []
