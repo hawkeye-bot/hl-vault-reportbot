@@ -30,6 +30,11 @@ _STYLE = mpf.make_mpf_style(
 # order side, and are deliberately the other way round per user preference.
 _BUY_COLOR = "#f85149"
 _SELL_COLOR = "#3fb950"
+# Fill triangles use the opposite mapping from the order lines above, per
+# user preference: buys are a green triangle below the candle, sells a red
+# triangle above it.
+_BUY_MARKER_COLOR = _SELL_COLOR
+_SELL_MARKER_COLOR = _BUY_COLOR
 _CURRENT_PRICE_COLOR = "#f0883e"
 _ENTRY_PRICE_COLOR = "#58a6ff"
 
@@ -102,8 +107,8 @@ def render_candles(
 ) -> bytes:
     """Render candles (as returned by HyperliquidClient.get_candles) to a PNG,
     with optional overlays: `buy_fills` (raw fill dicts within the candle
-    window) as red upside-down triangles above each fill's candle, and
-    `sell_fills` as green right-side-up triangles below each fill's candle -
+    window) as green right-side-up triangles below each fill's candle, and
+    `sell_fills` as red upside-down triangles above each fill's candle -
     a mirror image of the buy markers (opposite side of the candle, opposite
     point direction, opposite color) so a trade's entries and exit(s) both
     show on the same chart. Each is one marker per order that filled
@@ -135,9 +140,9 @@ def render_candles(
 
     addplots = []
     if buy_fills:
-        addplots += _fill_markers(buy_fills, df, "v", _BUY_COLOR, df["High"], 1)
+        addplots += _fill_markers(buy_fills, df, "^", _BUY_MARKER_COLOR, df["Low"], -1)
     if sell_fills:
-        addplots += _fill_markers(sell_fills, df, "^", _SELL_COLOR, df["Low"], -1)
+        addplots += _fill_markers(sell_fills, df, "v", _SELL_MARKER_COLOR, df["High"], 1)
 
     hlines_prices: list[float] = []
     hlines_colors: list[str] = []
