@@ -7,3 +7,4 @@ __pycache__/
 .idea/
 report/cache/
 *.pdf
+performance_report.html
