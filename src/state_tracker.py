@@ -280,12 +280,28 @@ def buy_order_counts(orders: list[dict]) -> dict[str, int]:
     return counts
 
 
-def has_single_buy_order_left(orders: list[dict]) -> bool:
-    """True if any coin currently has exactly one resting (non-reduce-only)
-    buy order - i.e. its DCA ladder is down to its last rung - so the poll
-    loop can switch to a faster heartbeat while that's the case.
+def needs_fast_heartbeat(
+    asset_positions: list[dict], orders: list[dict], exposure_base: float | None
+) -> bool:
+    """True if any open position has run its DCA ladder dry (no resting
+    non-reduce-only buy orders left at all) *and* its exposure is above 100%
+    of `exposure_base` (the whole vault's value for the vault, account equity
+    for perps) - so the poll loop can switch to a faster heartbeat while
+    that's the case. Only coins with an open position count: a flat coin's
+    lone re-entry order isn't a ladder running out.
     """
-    return any(count == 1 for count in buy_order_counts(orders).values())
+    if not exposure_base:
+        return False
+    counts = buy_order_counts(orders)
+    for ap in asset_positions:
+        pos = ap.get("position", {})
+        coin = pos.get("coin")
+        if not coin or float(pos.get("szi", 0) or 0) == 0:
+            continue
+        notional = float(pos.get("positionValue", 0) or 0)
+        if counts.get(coin, 0) == 0 and notional / exposure_base > 1.0:
+            return True
+    return False
 
 
 def format_sell_coverage_gap(gap: dict) -> str:
@@ -807,6 +823,32 @@ def summary_rows(
                 rows.append(("Re-entry", f"{coin} @ ${_format_price(max(buys))}"))
                 break
     return rows
+
+
+def pnl_glance(asset_positions: list[dict], fraction: float | None = 1.0) -> str:
+    """Total unrealized PnL across one side's open positions, scaled by
+    `fraction` (same convention as summary_rows), as a short "+$1.23" -
+    or "Flat" with no open position, "?" if the share can't be computed.
+    Feeds the heartbeat's one-line glance header (format_pnl_glance_line).
+    """
+    open_positions = [
+        ap.get("position", {})
+        for ap in asset_positions
+        if float(ap.get("position", {}).get("szi", 0) or 0) != 0
+    ]
+    if not open_positions:
+        return "Flat"
+    if fraction is None:
+        return "?"
+    pnl = sum(float(p.get("unrealizedPnl", 0) or 0) for p in open_positions) * fraction
+    sign = "+" if pnl >= 0 else "-"
+    return f"{sign}${abs(pnl):,.2f}"
+
+
+def format_pnl_glance_line(vault_pnl: str, perps_pnl: str) -> str:
+    """One short plain-text line with both sides' PnL, placed at the very top
+    of the heartbeat so it fits a smartwatch notification preview."""
+    return f"Vault {vault_pnl} | Perps {perps_pnl}"
 
 
 def format_combined_summary(

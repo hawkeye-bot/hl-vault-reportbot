@@ -45,12 +45,14 @@ from src.state_tracker import (
     format_open_orders,
     format_account_summary,
     format_combined_summary,
+    format_pnl_glance_line,
     format_position_status,
     format_sell_coverage_gap,
     format_table,
     format_unstuck_episode,
     group_fills_by_order,
-    has_single_buy_order_left,
+    needs_fast_heartbeat,
+    pnl_glance,
     historical_order_sizes,
     is_loss_realizing_sell,
     needs_fresh_numbering,
@@ -1245,16 +1247,17 @@ async def poll_loop(
                 state.account_sell_coverage_warned = True
 
             # Heartbeat: prove we're still alive if nothing else has posted in a
-            # while. Runs on a shorter interval whenever some coin's DCA ladder
-            # (vault or perps) is down to its last buy order, for closer
-            # monitoring near the end of a ladder. One combined, chart-less
-            # summary of both the vault and perps - /vault and /perps are
-            # there for the full tables and charts.
+            # while. Runs on a shorter interval whenever some open position
+            # (vault or perps) has no resting buy orders left at all and its
+            # exposure is above 100%, for closer monitoring once a ladder has
+            # run dry while over-extended. One combined, chart-less summary
+            # of both the vault and perps - /vault and /perps are there for
+            # the full tables and charts.
+            fast = needs_fast_heartbeat(positions, orders, vault_value) or needs_fast_heartbeat(
+                account_positions, account_orders, account_value
+            )
             heartbeat_interval = (
-                HEARTBEAT_FAST_INTERVAL_SECONDS
-                if has_single_buy_order_left(orders)
-                or has_single_buy_order_left(account_orders)
-                else HEARTBEAT_INTERVAL_SECONDS
+                HEARTBEAT_FAST_INTERVAL_SECONDS if fast else HEARTBEAT_INTERVAL_SECONDS
             )
             silence = time.monotonic() - notifier.last_sent_at
             if silence >= heartbeat_interval:
@@ -1265,8 +1268,16 @@ async def poll_loop(
                     summary_rows(positions, orders, equity, vault_value, vault_fraction),
                     summary_rows(account_positions, account_orders, account_value, account_value),
                 )
+                header = "⚡ <b>Heartbeat</b>" if fast else "<b>Heartbeat</b>"
+                # PnL of both sides first, as one short plain-text line, so
+                # it's readable in a watch notification preview without the
+                # table below.
+                glance = format_pnl_glance_line(
+                    pnl_glance(positions, vault_fraction),
+                    pnl_glance(account_positions),
+                )
                 await notifier.send(
-                    f"<b>Heartbeat</b>\n{summary}",
+                    f"{glance}\n{header}\n{summary}",
                     reply_markup=BOT_KEYBOARD,
                 )
 
