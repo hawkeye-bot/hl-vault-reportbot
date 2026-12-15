@@ -1,4 +1,6 @@
 import os
+from dataclasses import dataclass
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -13,13 +15,35 @@ def _env_bool(name: str, default: bool) -> bool:
 
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-VAULT_ADDRESS = os.environ["VAULT_ADDRESS"]
-USER_ADDRESS = os.environ["USER_ADDRESS"]
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
 LIQUIDATION_WARN_THRESHOLD = float(os.getenv("LIQUIDATION_WARN_THRESHOLD", "0.1"))
-HEARTBEAT_INTERVAL_SECONDS = int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "1800"))
-HEARTBEAT_FAST_INTERVAL_SECONDS = int(os.getenv("HEARTBEAT_FAST_INTERVAL_SECONDS", "900"))
-QUIET_HOURS_START = int(os.getenv("QUIET_HOURS_START", "23"))
-QUIET_HOURS_END = int(os.getenv("QUIET_HOURS_END", "6"))
-VAULT_TRACKING_ENABLED = _env_bool("VAULT_TRACKING_ENABLED", True)
-PERPS_TRACKING_ENABLED = _env_bool("PERPS_TRACKING_ENABLED", True)
+
+
+@dataclass
+class Settings:
+    """Settings editable at runtime via /config. Read through the shared
+    `settings` instance on every use (never copied into a local or a
+    module-level constant), so a change made by /config takes effect
+    without a restart. /config also writes each change to .env so it
+    survives the next restart."""
+
+    vault_address: str
+    user_address: str
+    heartbeat_interval_seconds: int
+    heartbeat_fast_interval_seconds: int
+    quiet_hours_start: int
+    quiet_hours_end: int
+    vault_tracking_enabled: bool
+    perps_tracking_enabled: bool
+
+
+settings = Settings(
+    vault_address=os.environ["VAULT_ADDRESS"],
+    user_address=os.environ["USER_ADDRESS"],
+    heartbeat_interval_seconds=int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "1800")),
+    heartbeat_fast_interval_seconds=int(os.getenv("HEARTBEAT_FAST_INTERVAL_SECONDS", "900")),
+    quiet_hours_start=int(os.getenv("QUIET_HOURS_START", "23")),
+    quiet_hours_end=int(os.getenv("QUIET_HOURS_END", "6")),
+    vault_tracking_enabled=_env_bool("VAULT_TRACKING_ENABLED", True),
+    perps_tracking_enabled=_env_bool("PERPS_TRACKING_ENABLED", True),
+)

@@ -5,7 +5,7 @@ from datetime import datetime
 
 from telegram import Bot
 
-from src.config import QUIET_HOURS_END, QUIET_HOURS_START
+from src.config import settings
 
 log = logging.getLogger(__name__)
 
@@ -18,10 +18,11 @@ SEND_TIMEOUT_SECONDS = 20
 
 
 def _in_quiet_hours(now: datetime | None = None) -> bool:
-    """True during the configured quiet-hours window (QUIET_HOURS_START-QUIET_HOURS_END,
-    local time), when non-critical messages are held."""
+    """True during the configured quiet-hours window (settings.quiet_hours_start
+    to settings.quiet_hours_end, local time), when non-critical messages are
+    held. Read live, so a /config change applies to the very next send."""
     hour = (now or datetime.now()).hour
-    return hour >= QUIET_HOURS_START or hour < QUIET_HOURS_END
+    return hour >= settings.quiet_hours_start or hour < settings.quiet_hours_end
 
 
 class TelegramNotifier:

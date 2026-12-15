@@ -1,6 +1,7 @@
 """Tracks vault state between polls and formats fill notifications."""
 
 import math
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -47,6 +48,47 @@ class VaultState:
     # while awaiting the matching "quiet_end" step (see handle_config_reply);
     # None the rest of the time.
     pending_quiet_hours_start: int | None = None
+    # Fill-history cursors for the vault and for USER_ADDRESS's own perps -
+    # reset to "now" whenever that side is (re)seeded, so re-enabling it or
+    # switching addresses never replays fills from before.
+    last_fill_time_ms: int = 0
+    last_user_fill_time_ms: int = 0
+    # True until the poll loop has run the side's startup seeding (first
+    # entry prices, order numbers, cursor) for the current settings. Set
+    # again whenever a /config change invalidates that seeding (address
+    # change) or while the side is disabled, so it's redone fresh, in the
+    # poll loop rather than a handler, before the side is next polled.
+    vault_needs_seed: bool = True
+    perps_needs_seed: bool = True
+
+    def reset_vault(self) -> None:
+        """Forget everything vault-side, ready for a fresh seed."""
+        self.liquidation_warned = False
+        self.sell_coverage_warned = False
+        self.sell_coverage_gap_streak = 0
+        self.first_entry_price = {}
+        self.order_numbers = {}
+        self.single_buy_order_since = {}
+        self.unstuck_episode_fills = {}
+        self.last_fill_time_ms = int(time.time() * 1000)
+
+    def reset_perps(self) -> None:
+        """Forget everything perps-side, ready for a fresh seed."""
+        self.account_liquidation_warned = False
+        self.account_sell_coverage_warned = False
+        self.account_sell_coverage_gap_streak = 0
+        self.account_first_entry_price = {}
+        self.account_order_numbers = {}
+        self.account_single_buy_order_since = {}
+        self.account_unstuck_episode_fills = {}
+        self.last_user_fill_time_ms = int(time.time() * 1000)
+
+    def reset_hype_spot(self) -> None:
+        """Drop the HYPE cost-basis cache (it belongs to the old user
+        address), so the next /account rebuilds it from full history."""
+        self.hype_spot_position = 0.0
+        self.hype_spot_cost_basis = 0.0
+        self.hype_spot_synced_until_ms = 0
 
 
 def _pair(coin: str) -> str:

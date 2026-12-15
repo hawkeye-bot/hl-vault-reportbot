@@ -19,18 +19,11 @@ from telegram.ext import (
 )
 
 from src.config import (
-    HEARTBEAT_FAST_INTERVAL_SECONDS,
-    HEARTBEAT_INTERVAL_SECONDS,
     LIQUIDATION_WARN_THRESHOLD,
-    PERPS_TRACKING_ENABLED,
     POLL_INTERVAL_SECONDS,
-    QUIET_HOURS_END,
-    QUIET_HOURS_START,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
-    USER_ADDRESS,
-    VAULT_ADDRESS,
-    VAULT_TRACKING_ENABLED,
+    settings,
 )
 from src.chart import render_candles
 from src.hl_client import HyperliquidClient
@@ -74,17 +67,19 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def _bot_keyboard() -> ReplyKeyboardMarkup:
     """The persistent reply keyboard - /vault and /perps only appear while
-    their tracking is enabled (see /config)."""
+    their tracking is enabled (see /config). Built fresh for every message,
+    since tracking can be toggled at runtime."""
     status_row = [
         cmd
-        for cmd, enabled in (("/vault", VAULT_TRACKING_ENABLED), ("/perps", PERPS_TRACKING_ENABLED))
+        for cmd, enabled in (
+            ("/vault", settings.vault_tracking_enabled),
+            ("/perps", settings.perps_tracking_enabled),
+        )
         if enabled
     ]
     rows = ([status_row] if status_row else []) + [["/account", "/config"]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
-
-BOT_KEYBOARD = _bot_keyboard()
 FIRST_ENTRY_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
 SELL_COVERAGE_GAP_STREAK_THRESHOLD = 3  # consecutive cycles before warning
 CHART_INTERVAL = "15m"
@@ -521,9 +516,9 @@ def _account_status_message(
 
 
 async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not VAULT_TRACKING_ENABLED:
+    if not settings.vault_tracking_enabled:
         await update.message.reply_text(
-            "Vault tracking is disabled - enable it via /config.", reply_markup=BOT_KEYBOARD
+            "Vault tracking is disabled - enable it via /config.", reply_markup=_bot_keyboard()
         )
         return
     client: HyperliquidClient = context.bot_data["client"]
@@ -531,14 +526,14 @@ async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TY
     text, positions, orders = _status_message("Vault Status", client, state)
 
     async def send_text(t: str) -> None:
-        await update.message.reply_text(t, parse_mode="HTML", reply_markup=BOT_KEYBOARD)
+        await update.message.reply_text(t, parse_mode="HTML", reply_markup=_bot_keyboard())
 
     async def send_photo(photo: bytes, caption: str) -> None:
         await update.message.reply_photo(
             photo,
             caption=caption,
             parse_mode="HTML",
-            reply_markup=BOT_KEYBOARD,
+            reply_markup=_bot_keyboard(),
             show_caption_above_media=True,
         )
 
@@ -553,9 +548,9 @@ async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAU
     button rather than folding into /vault, since these are two unrelated
     positions and the user wants to be able to request either on its own.
     """
-    if not PERPS_TRACKING_ENABLED:
+    if not settings.perps_tracking_enabled:
         await update.message.reply_text(
-            "Perps tracking is disabled - enable it via /config.", reply_markup=BOT_KEYBOARD
+            "Perps tracking is disabled - enable it via /config.", reply_markup=_bot_keyboard()
         )
         return
     client: HyperliquidClient = context.bot_data["client"]
@@ -563,14 +558,14 @@ async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAU
     text, positions, orders = _account_status_message("Perps Status", client, state)
 
     async def send_text(t: str) -> None:
-        await update.message.reply_text(t, parse_mode="HTML", reply_markup=BOT_KEYBOARD)
+        await update.message.reply_text(t, parse_mode="HTML", reply_markup=_bot_keyboard())
 
     async def send_photo(photo: bytes, caption: str) -> None:
         await update.message.reply_photo(
             photo,
             caption=caption,
             parse_mode="HTML",
-            reply_markup=BOT_KEYBOARD,
+            reply_markup=_bot_keyboard(),
             show_caption_above_media=True,
         )
 
@@ -670,11 +665,11 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
             chart,
             caption=text,
             parse_mode="HTML",
-            reply_markup=BOT_KEYBOARD,
+            reply_markup=_bot_keyboard(),
             show_caption_above_media=True,
         )
     else:
-        await update.message.reply_text(text, parse_mode="HTML", reply_markup=BOT_KEYBOARD)
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=_bot_keyboard())
 
 
 def _is_authorized(update: Update) -> bool:
@@ -712,15 +707,15 @@ def _config_menu_markup() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("Update quiet hours", callback_data="config:quiet_start")],
             [
                 InlineKeyboardButton(
-                    f"Vault tracking: {'ON' if VAULT_TRACKING_ENABLED else 'OFF'} (tap to "
-                    f"{'disable' if VAULT_TRACKING_ENABLED else 'enable'})",
+                    f"Vault tracking: {'ON' if settings.vault_tracking_enabled else 'OFF'} (tap to "
+                    f"{'disable' if settings.vault_tracking_enabled else 'enable'})",
                     callback_data="config:toggle_vault",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    f"Perps tracking: {'ON' if PERPS_TRACKING_ENABLED else 'OFF'} (tap to "
-                    f"{'disable' if PERPS_TRACKING_ENABLED else 'enable'})",
+                    f"Perps tracking: {'ON' if settings.perps_tracking_enabled else 'OFF'} (tap to "
+                    f"{'disable' if settings.perps_tracking_enabled else 'enable'})",
                     callback_data="config:toggle_perps",
                 )
             ],
@@ -728,21 +723,30 @@ def _config_menu_markup() -> InlineKeyboardMarkup:
     )
 
 
+def _update_setting(
+    context: ContextTypes.DEFAULT_TYPE, attr: str, env_key: str, value, env_value: str
+) -> None:
+    """Apply a /config change live (the shared `settings` object), persist it
+    to .env so it survives a restart, and wake the poll loop so anything
+    that depends on it (address, tracking toggle) is applied right away."""
+    setattr(settings, attr, value)
+    set_key(find_dotenv(), env_key, env_value)
+    log.info("Config: %s set to %s", env_key, env_value)
+    context.bot_data["wake_event"].set()
+
+
 async def handle_config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Entry point for the configuration submenu: an inline keyboard (not
     the persistent reply keyboard, since these are one-off actions rather
     than something to keep on hand) offering a restart, read-only lookups
     of the vault/user address, heartbeat intervals, and quiet-hours window
-    currently in effect (just the live constants - no restart needed,
-    nothing to persist), and updates to any of those. Every update is
-    persisted to .env (set_key, so the rest of the file is left untouched)
-    and takes effect by restarting the process - this bot has no in-process
-    path to safely swap the vault/user identity every other piece of state
-    (order_numbers, first_entry_price, the HYPE cost-basis cache, etc.) is
-    keyed to, so a fresh process picking up the new .env values on startup
-    is far simpler and more robust than trying to hot-swap all of that; the
-    heartbeat/quiet-hours settings piggyback on the same restart mechanism
-    for consistency even though nothing else actually depends on them.
+    currently in effect, updates to any of those, and vault/perps tracking
+    toggles. Every update takes effect live, without a restart: it's
+    written to the shared `settings` object (read on every use) and to
+    .env (set_key, so the rest of the file is left untouched) so it
+    survives the next restart. Changes that invalidate tracking state (an
+    address, a tracking toggle) are applied by the poll loop's
+    _apply_config_changes between cycles, woken right away via wake_event.
     """
     await update.message.reply_text(
         "<b>Configuration</b>",
@@ -762,9 +766,10 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
     if action == "restart":
         await query.edit_message_text("🔄 Restarting bot...")
         context.bot_data["shutdown_event"].set()
+        context.bot_data["wake_event"].set()
     elif action in ("show_vault", "show_user"):
         label = "Vault" if action == "show_vault" else "User"
-        address = VAULT_ADDRESS if action == "show_vault" else USER_ADDRESS
+        address = settings.vault_address if action == "show_vault" else settings.user_address
         await query.edit_message_text(
             f"{label} monitored:\n<code>{address}</code>",
             parse_mode="HTML",
@@ -781,19 +786,19 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
         )
     elif action == "show_heartbeat":
         await query.edit_message_text(
-            f"Heartbeat interval: <code>{HEARTBEAT_INTERVAL_SECONDS}</code> seconds",
+            f"Heartbeat interval: <code>{settings.heartbeat_interval_seconds}</code> seconds",
             parse_mode="HTML",
             reply_markup=_config_menu_markup(),
         )
     elif action == "show_heartbeat_fast":
         await query.edit_message_text(
-            f"Fast heartbeat interval: <code>{HEARTBEAT_FAST_INTERVAL_SECONDS}</code> seconds",
+            f"Fast heartbeat interval: <code>{settings.heartbeat_fast_interval_seconds}</code> seconds",
             parse_mode="HTML",
             reply_markup=_config_menu_markup(),
         )
     elif action == "show_quiet_hours":
         await query.edit_message_text(
-            f"Quiet hours: <code>{QUIET_HOURS_START:02d}:00-{QUIET_HOURS_END:02d}:00</code> local time",
+            f"Quiet hours: <code>{settings.quiet_hours_start:02d}:00-{settings.quiet_hours_end:02d}:00</code> local time",
             parse_mode="HTML",
             reply_markup=_config_menu_markup(),
         )
@@ -815,21 +820,27 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
             ),
         )
     elif action in ("toggle_vault", "toggle_perps"):
-        # Persisted and applied via restart, like every other setting: a
-        # side that was off has no fill cursor/order numbers/first-entry
-        # prices to resume from, so starting fresh (startup seeding, fill
-        # cursor at "now") is what keeps re-enabling from replaying
-        # everything that happened while it was off.
-        label, key, enabled = (
-            ("Vault", "VAULT_TRACKING_ENABLED", VAULT_TRACKING_ENABLED)
+        # Applied live: the poll loop's _apply_config_changes reseeds a
+        # re-enabled side from scratch (fill cursor at "now"), so nothing
+        # that happened while it was off gets replayed.
+        attr, label, key = (
+            ("vault_tracking_enabled", "Vault", "VAULT_TRACKING_ENABLED")
             if action == "toggle_vault"
-            else ("Perps", "PERPS_TRACKING_ENABLED", PERPS_TRACKING_ENABLED)
+            else ("perps_tracking_enabled", "Perps", "PERPS_TRACKING_ENABLED")
         )
-        set_key(find_dotenv(), key, "false" if enabled else "true")
+        enabled = not getattr(settings, attr)
+        _update_setting(context, attr, key, enabled, "true" if enabled else "false")
+        # Redraw the menu so the button shows the new state.
         await query.edit_message_text(
-            f"{label} tracking {'disabled' if enabled else 'enabled'}. Restarting bot to apply it..."
+            "<b>Configuration</b>", parse_mode="HTML", reply_markup=_config_menu_markup()
         )
-        context.bot_data["shutdown_event"].set()
+        # A separate message, since only a new message (not an edit) can
+        # carry the reply keyboard, whose /vault or /perps button follows
+        # the toggle.
+        await query.message.reply_text(
+            f"{label} tracking {'enabled' if enabled else 'disabled'}.",
+            reply_markup=_bot_keyboard(),
+        )
     elif action == "cancel":
         state.pending_config_update = None
         state.pending_quiet_hours_start = None
@@ -844,7 +855,7 @@ async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
     since this bot only ever talks to one chat and doesn't need
     general-purpose multi-step conversation tracking. Quiet hours needs two
     values, so "quiet_start" transitions straight to "quiet_end" instead of
-    restarting after the first reply - state.pending_quiet_hours_start holds
+    applying after the first reply - state.pending_quiet_hours_start holds
     the start value in between. A no-op whenever nothing is pending, so it
     doesn't interfere with any other message.
     """
@@ -867,13 +878,16 @@ async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
                 " Send it again, or tap Cancel above."
             )
             return
-        key = "VAULT_ADDRESS" if pending == "vault" else "USER_ADDRESS"
-        set_key(find_dotenv(), key, text)
+        attr, key = (
+            ("vault_address", "VAULT_ADDRESS")
+            if pending == "vault"
+            else ("user_address", "USER_ADDRESS")
+        )
+        _update_setting(context, attr, key, text, text)
         state.pending_config_update = None
         await update.message.reply_text(
-            f"{key} updated. Restarting bot to apply it...", reply_markup=BOT_KEYBOARD
+            f"{key} updated - tracking switches over now.", reply_markup=_bot_keyboard()
         )
-        context.bot_data["shutdown_event"].set()
         return
 
     if pending in ("heartbeat", "heartbeat_fast"):
@@ -883,17 +897,14 @@ async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
                 " Send it again, or tap Cancel above."
             )
             return
-        key = (
-            "HEARTBEAT_INTERVAL_SECONDS"
+        attr, key = (
+            ("heartbeat_interval_seconds", "HEARTBEAT_INTERVAL_SECONDS")
             if pending == "heartbeat"
-            else "HEARTBEAT_FAST_INTERVAL_SECONDS"
+            else ("heartbeat_fast_interval_seconds", "HEARTBEAT_FAST_INTERVAL_SECONDS")
         )
-        set_key(find_dotenv(), key, text)
+        _update_setting(context, attr, key, int(text), text)
         state.pending_config_update = None
-        await update.message.reply_text(
-            f"{key} updated. Restarting bot to apply it...", reply_markup=BOT_KEYBOARD
-        )
-        context.bot_data["shutdown_event"].set()
+        await update.message.reply_text(f"{key} updated.", reply_markup=_bot_keyboard())
         return
 
     if pending in ("quiet_start", "quiet_end"):
@@ -911,144 +922,216 @@ async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
                 "Send the quiet-hours end hour (0-23, local time).", reply_markup=cancel_markup
             )
             return
-        set_key(find_dotenv(), "QUIET_HOURS_START", str(state.pending_quiet_hours_start))
-        set_key(find_dotenv(), "QUIET_HOURS_END", str(hour))
+        start = state.pending_quiet_hours_start
+        _update_setting(context, "quiet_hours_start", "QUIET_HOURS_START", start, str(start))
+        _update_setting(context, "quiet_hours_end", "QUIET_HOURS_END", hour, str(hour))
         state.pending_config_update = None
         state.pending_quiet_hours_start = None
         await update.message.reply_text(
-            "Quiet hours updated. Restarting bot to apply it...", reply_markup=BOT_KEYBOARD
+            f"Quiet hours updated to {start:02d}:00-{hour:02d}:00.", reply_markup=_bot_keyboard()
         )
-        context.bot_data["shutdown_event"].set()
         return
 
 
-async def poll_loop(
-    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState, shutdown_event: asyncio.Event
+async def _seed_vault(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState
 ) -> None:
-    last_fill_time_ms = int(time.time() * 1000)
-    last_user_fill_time_ms = int(time.time() * 1000)
+    """(Re)start vault tracking: seed first-entry prices and order numbers
+    from fill history and send the "Vault monitor started" summary. Run by
+    the poll loop at startup and again whenever /config re-enables vault
+    tracking or changes an address (after state.reset_vault())."""
+    startup_positions = client.get_open_positions()
+    startup_vault_value = _vault_value(client.get_margin_summary())
+    startup_equity = _user_equity(client.get_vault_details())
+
+    # Seed the true first-fill price for positions already open when the bot
+    # starts (e.g. after downtime) from fill history, so "Distance" is right
+    # even though we didn't watch this position open live. Falls back to the
+    # current blended entry price if the opening fill is older than the
+    # lookback window.
+    lookback_fills = client.get_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
+    for ap in startup_positions:
+        pos = ap.get("position", {})
+        coin = pos.get("coin")
+        if not coin or float(pos.get("szi", 0) or 0) == 0:
+            continue
+        open_price = find_position_open_price(lookback_fills, coin)
+        state.first_entry_price[coin] = (
+            open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
+        )
+
+    tracking_table = format_table([("Tracking", client.vault_address), ("User", client.user_address)])
+    startup_open_orders = client.get_open_orders()
+    # Reuses the lookback_fills already fetched above for first_entry_price,
+    # rather than _update_order_numbers's own fetch, to avoid a duplicate
+    # API call at startup.
+    startup_coins = {
+        o.get("coin")
+        for o in startup_open_orders
+        if o.get("side") == "B" and not o.get("reduceOnly")
+    }
+    startup_active_coins = set(_active_coins(startup_positions))
+    startup_historical_sizes = {
+        coin: historical_order_sizes(lookback_fills, coin) if coin in startup_active_coins else []
+        for coin in startup_coins
+    }
+    state.order_numbers = assign_order_numbers(
+        startup_open_orders, state.order_numbers, startup_historical_sizes
+    )
+    startup_orders = format_open_orders(
+        startup_open_orders,
+        state.first_entry_price,
+        startup_vault_value,
+        startup_equity,
+    )
+    await notifier.send(
+        f"<b>Vault monitor started</b>\n{tracking_table}\n\n"
+        f"{format_position_status(startup_positions, startup_vault_value, startup_equity, _sell_price_by_coin(startup_open_orders), _pending_entry_coin(startup_positions, startup_open_orders))}\n\n"
+        f"<b>Open orders</b>\n{startup_orders}",
+        reply_markup=_bot_keyboard(),
+    )
+
+
+async def _seed_perps(
+    client: HyperliquidClient,
+    notifier: TelegramNotifier,
+    state: VaultState,
+    perp_coin_names: set[str],
+) -> None:
+    """Perps counterpart of _seed_vault, for USER_ADDRESS's own perps."""
+    # Same startup seeding as above, but for USER_ADDRESS's own direct perp
+    # positions ("Perps") - a separate trading bot on this account, running
+    # a DCA ladder closely resembling the vault's, unrelated to the vault
+    # itself. user_fills_by_time returns both perp and spot fills with no
+    # asset-class field, so this is filtered to perp_coin_names to exclude
+    # spot fills (e.g. HYPE DCA).
+    startup_account_positions = client.get_user_open_positions()
+    startup_account_value = client.get_user_account_equity()
+    lookback_user_fills = [
+        f for f in client.get_user_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
+        if f.get("coin") in perp_coin_names
+    ]
+    for ap in startup_account_positions:
+        pos = ap.get("position", {})
+        coin = pos.get("coin")
+        if not coin or float(pos.get("szi", 0) or 0) == 0:
+            continue
+        open_price = find_position_open_price(lookback_user_fills, coin)
+        state.account_first_entry_price[coin] = (
+            open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
+        )
+
+    startup_account_open_orders = [
+        o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
+    ]
+    startup_account_coins = {
+        o.get("coin")
+        for o in startup_account_open_orders
+        if o.get("side") == "B" and not o.get("reduceOnly")
+    }
+    startup_account_active_coins = set(_active_coins(startup_account_positions))
+    startup_account_historical_sizes = {
+        coin: historical_order_sizes(lookback_user_fills, coin)
+        if coin in startup_account_active_coins
+        else []
+        for coin in startup_account_coins
+    }
+    state.account_order_numbers = assign_order_numbers(
+        startup_account_open_orders, state.account_order_numbers, startup_account_historical_sizes
+    )
+    startup_account_orders = format_open_orders(
+        startup_account_open_orders,
+        state.account_first_entry_price,
+        startup_account_value,
+        startup_account_value,
+    )
+    await notifier.send(
+        f"<b>Perps monitor started</b>\n"
+        f"{format_table([('Tracking', client.user_address)])}\n\n"
+        f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
+        f"<b>Open orders</b>\n{startup_account_orders}",
+        reply_markup=_bot_keyboard(),
+    )
+
+
+async def _apply_config_changes(
+    client: HyperliquidClient,
+    notifier: TelegramNotifier,
+    state: VaultState,
+    perp_coin_names: set[str],
+) -> None:
+    """Bring the client and tracking state in line with `settings`, run at
+    the top of every poll cycle (and once at startup). /config handlers only
+    ever change `settings`; this is the one place their effects are applied,
+    between cycles, so a cycle never runs half on old and half on new
+    addresses/state. A changed address points the client at it and marks
+    the affected side(s) for reseeding; a disabled side is kept marked so
+    that re-enabling it starts fresh (cursor at "now", no replay of fills
+    that happened while it was off) rather than resuming stale state.
+    """
+    if client.vault_address != settings.vault_address:
+        client.vault_address = settings.vault_address
+        state.vault_needs_seed = True
+    if client.user_address != settings.user_address:
+        client.user_address = settings.user_address
+        # The vault side reports this user's share of the vault, so it
+        # depends on the user address too.
+        state.vault_needs_seed = True
+        state.perps_needs_seed = True
+        state.reset_hype_spot()
+
+    if not settings.vault_tracking_enabled:
+        state.vault_needs_seed = True
+    elif state.vault_needs_seed:
+        state.reset_vault()
+        await _seed_vault(client, notifier, state)
+        state.vault_needs_seed = False
+
+    if not settings.perps_tracking_enabled:
+        state.perps_needs_seed = True
+    elif state.perps_needs_seed:
+        state.reset_perps()
+        await _seed_perps(client, notifier, state, perp_coin_names)
+        state.perps_needs_seed = False
+
+
+async def poll_loop(
+    client: HyperliquidClient,
+    notifier: TelegramNotifier,
+    state: VaultState,
+    shutdown_event: asyncio.Event,
+    wake_event: asyncio.Event,
+) -> None:
     perp_coin_names = client.get_perp_coin_names()
 
-    log.info("Starting vault monitor for %s", VAULT_ADDRESS)
-    if VAULT_TRACKING_ENABLED:
-        startup_positions = client.get_open_positions()
-        startup_vault_value = _vault_value(client.get_margin_summary())
-        startup_equity = _user_equity(client.get_vault_details())
-
-        # Seed the true first-fill price for positions already open when the bot
-        # starts (e.g. after downtime) from fill history, so "Distance" is right
-        # even though we didn't watch this position open live. Falls back to the
-        # current blended entry price if the opening fill is older than the
-        # lookback window.
-        lookback_fills = client.get_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
-        for ap in startup_positions:
-            pos = ap.get("position", {})
-            coin = pos.get("coin")
-            if not coin or float(pos.get("szi", 0) or 0) == 0:
-                continue
-            open_price = find_position_open_price(lookback_fills, coin)
-            state.first_entry_price[coin] = (
-                open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
-            )
-
-        tracking_table = format_table([("Tracking", VAULT_ADDRESS), ("User", USER_ADDRESS)])
-        startup_open_orders = client.get_open_orders()
-        # Reuses the lookback_fills already fetched above for first_entry_price,
-        # rather than _update_order_numbers's own fetch, to avoid a duplicate
-        # API call at startup.
-        startup_coins = {
-            o.get("coin")
-            for o in startup_open_orders
-            if o.get("side") == "B" and not o.get("reduceOnly")
-        }
-        startup_active_coins = set(_active_coins(startup_positions))
-        startup_historical_sizes = {
-            coin: historical_order_sizes(lookback_fills, coin) if coin in startup_active_coins else []
-            for coin in startup_coins
-        }
-        state.order_numbers = assign_order_numbers(
-            startup_open_orders, state.order_numbers, startup_historical_sizes
-        )
-        startup_orders = format_open_orders(
-            startup_open_orders,
-            state.first_entry_price,
-            startup_vault_value,
-            startup_equity,
-        )
-        await notifier.send(
-            f"<b>Vault monitor started</b>\n{tracking_table}\n\n"
-            f"{format_position_status(startup_positions, startup_vault_value, startup_equity, _sell_price_by_coin(startup_open_orders), _pending_entry_coin(startup_positions, startup_open_orders))}\n\n"
-            f"<b>Open orders</b>\n{startup_orders}",
-            reply_markup=BOT_KEYBOARD,
-        )
-
-    if PERPS_TRACKING_ENABLED:
-        # Same startup seeding as above, but for USER_ADDRESS's own direct perp
-        # positions ("Perps") - a separate trading bot on this account, running
-        # a DCA ladder closely resembling the vault's, unrelated to the vault
-        # itself. user_fills_by_time returns both perp and spot fills with no
-        # asset-class field, so this is filtered to perp_coin_names to exclude
-        # spot fills (e.g. HYPE DCA).
-        startup_account_positions = client.get_user_open_positions()
-        startup_account_value = client.get_user_account_equity()
-        lookback_user_fills = [
-            f for f in client.get_user_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
-            if f.get("coin") in perp_coin_names
-        ]
-        for ap in startup_account_positions:
-            pos = ap.get("position", {})
-            coin = pos.get("coin")
-            if not coin or float(pos.get("szi", 0) or 0) == 0:
-                continue
-            open_price = find_position_open_price(lookback_user_fills, coin)
-            state.account_first_entry_price[coin] = (
-                open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
-            )
-
-        startup_account_open_orders = [
-            o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
-        ]
-        startup_account_coins = {
-            o.get("coin")
-            for o in startup_account_open_orders
-            if o.get("side") == "B" and not o.get("reduceOnly")
-        }
-        startup_account_active_coins = set(_active_coins(startup_account_positions))
-        startup_account_historical_sizes = {
-            coin: historical_order_sizes(lookback_user_fills, coin)
-            if coin in startup_account_active_coins
-            else []
-            for coin in startup_account_coins
-        }
-        state.account_order_numbers = assign_order_numbers(
-            startup_account_open_orders, state.account_order_numbers, startup_account_historical_sizes
-        )
-        startup_account_orders = format_open_orders(
-            startup_account_open_orders,
-            state.account_first_entry_price,
-            startup_account_value,
-            startup_account_value,
-        )
-        await notifier.send(
-            f"<b>Perps monitor started</b>\n"
-            f"{format_table([('Tracking', USER_ADDRESS)])}\n\n"
-            f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
-            f"<b>Open orders</b>\n{startup_account_orders}",
-            reply_markup=BOT_KEYBOARD,
-        )
-    if not VAULT_TRACKING_ENABLED and not PERPS_TRACKING_ENABLED:
-        # Neither startup message above went out - still confirm the
-        # (re)start and push the trimmed reply keyboard.
+    log.info("Starting vault monitor for %s", settings.vault_address)
+    try:
+        await _apply_config_changes(client, notifier, state, perp_coin_names)
+    except Exception as exc:
+        # Retried at the top of the next cycle (the needs_seed flags stay set)
+        log.error("Startup seeding error: %s", exc)
+    if not settings.vault_tracking_enabled and not settings.perps_tracking_enabled:
+        # Neither startup message went out - still confirm the start and
+        # push the trimmed reply keyboard.
         await notifier.send(
             "<b>Monitor started</b>\n<i>Vault and perps tracking are both disabled - "
             "enable either via /config.</i>",
-            reply_markup=BOT_KEYBOARD,
+            reply_markup=_bot_keyboard(),
         )
     _sd_notify("READY=1")
 
     while not shutdown_event.is_set():
         try:
-            if VAULT_TRACKING_ENABLED:
+            # Apply any /config change made since the last cycle, then fix
+            # which sides run for the rest of this cycle - a handler that
+            # toggles a side mid-cycle (at one of the awaits below) only
+            # takes effect from the next one, so a cycle never sees a side
+            # flip halfway through.
+            await _apply_config_changes(client, notifier, state, perp_coin_names)
+            vault_active = settings.vault_tracking_enabled and not state.vault_needs_seed
+            perps_active = settings.perps_tracking_enabled and not state.perps_needs_seed
+
+            if vault_active:
                 margin = client.get_margin_summary()
                 vault_value = _vault_value(margin)
                 equity = _user_equity(client.get_vault_details())
@@ -1077,7 +1160,7 @@ async def poll_loop(
                 # New fills, oldest first so a burst between polls posts in order;
                 # partial fills of the same order are grouped into one message
                 entry_price_by_coin = _entry_price_by_coin(positions)
-                new_fills = client.get_fills_since(last_fill_time_ms)
+                new_fills = client.get_fills_since(state.last_fill_time_ms)
                 unseen = [f for f in new_fills if f.get("hash") not in state.seen_fill_hashes]
                 unseen.sort(key=lambda f: f.get("time", 0))
                 for group in group_fills_by_order(unseen):
@@ -1145,9 +1228,9 @@ async def poll_loop(
                         state.first_entry_price.pop(coin, None)
                         state.unstuck_episode_fills.pop(coin, None)
                 if unseen:
-                    last_fill_time_ms = int(time.time() * 1000)
+                    state.last_fill_time_ms = int(time.time() * 1000)
 
-            if PERPS_TRACKING_ENABLED:
+            if perps_active:
                 # Same fill handling, but for USER_ADDRESS's own direct perp
                 # trading ("Perps") - a separate trading bot on this account,
                 # running a DCA ladder closely resembling the vault's, reported
@@ -1186,7 +1269,7 @@ async def poll_loop(
                 account_entry_price_by_coin = _entry_price_by_coin(account_positions)
                 new_user_fills = [
                     f
-                    for f in client.get_user_fills_since(last_user_fill_time_ms)
+                    for f in client.get_user_fills_since(state.last_user_fill_time_ms)
                     if f.get("coin") in perp_coin_names
                 ]
                 unseen_user = [
@@ -1253,9 +1336,9 @@ async def poll_loop(
                         state.account_first_entry_price.pop(coin, None)
                         state.account_unstuck_episode_fills.pop(coin, None)
                 if unseen_user:
-                    last_user_fill_time_ms = int(time.time() * 1000)
+                    state.last_user_fill_time_ms = int(time.time() * 1000)
 
-            if VAULT_TRACKING_ENABLED:
+            if vault_active:
                 # A long position whose resting sell orders don't add up to its full
                 # size can mean the vault's trading bot is offline or stuck (e.g. a
                 # DCA fill grew the position but the old sell order was never
@@ -1286,7 +1369,7 @@ async def poll_loop(
                     )
                     state.sell_coverage_warned = True
 
-            if PERPS_TRACKING_ENABLED:
+            if perps_active:
                 # Same sell-coverage-gap check as the vault's, scoped to this
                 # account's own positions/orders - skipped for a cycle in which
                 # any of this account's own fills just happened, for the same
@@ -1323,20 +1406,20 @@ async def poll_loop(
             # entirely - neither its section nor its PnL glance, nor can it
             # trigger the fast interval.
             fast = (
-                VAULT_TRACKING_ENABLED and needs_fast_heartbeat(positions, orders, vault_value)
+                vault_active and needs_fast_heartbeat(positions, orders, vault_value)
             ) or (
-                PERPS_TRACKING_ENABLED
+                perps_active
                 and needs_fast_heartbeat(account_positions, account_orders, account_value)
             )
             heartbeat_interval = (
-                HEARTBEAT_FAST_INTERVAL_SECONDS if fast else HEARTBEAT_INTERVAL_SECONDS
+                settings.heartbeat_fast_interval_seconds if fast else settings.heartbeat_interval_seconds
             )
             silence = time.monotonic() - notifier.last_sent_at
             if silence >= heartbeat_interval:
                 header = "⚡ <b>Heartbeat</b>" if fast else "<b>Heartbeat</b>"
-                if VAULT_TRACKING_ENABLED or PERPS_TRACKING_ENABLED:
+                if vault_active or perps_active:
                     vault_rows = vault_pnl = None
-                    if VAULT_TRACKING_ENABLED:
+                    if vault_active:
                         vault_fraction = (
                             equity / vault_value if vault_value and equity is not None else None
                         )
@@ -1345,7 +1428,7 @@ async def poll_loop(
                         )
                         vault_pnl = pnl_glance(positions, vault_fraction)
                     perps_rows = perps_pnl = None
-                    if PERPS_TRACKING_ENABLED:
+                    if perps_active:
                         perps_rows = summary_rows(
                             account_positions, account_orders, account_value, account_value
                         )
@@ -1358,7 +1441,7 @@ async def poll_loop(
                     text = f"{glance}\n{header}\n{summary}"
                 else:
                     text = f"{header}\n<i>Vault and perps tracking are both disabled.</i>"
-                await notifier.send(text, reply_markup=BOT_KEYBOARD)
+                await notifier.send(text, reply_markup=_bot_keyboard())
 
         except Exception as exc:
             log.error("Poll error: %s", exc)
@@ -1368,31 +1451,35 @@ async def poll_loop(
         # watchdog eventually force-restarts the process.
         _sd_notify("WATCHDOG=1")
         # Waits for the usual poll interval, but wakes immediately (rather
-        # than finishing out the interval) if /config's restart or an
-        # address update sets shutdown_event, so a requested restart
-        # happens promptly instead of after a possibly-long delay.
+        # than finishing out the interval) when /config sets wake_event -
+        # for a restart, or so a settings change (address, tracking toggle)
+        # is applied by _apply_config_changes right away.
         try:
-            await asyncio.wait_for(shutdown_event.wait(), timeout=POLL_INTERVAL_SECONDS)
+            await asyncio.wait_for(wake_event.wait(), timeout=POLL_INTERVAL_SECONDS)
         except asyncio.TimeoutError:
             pass
+        wake_event.clear()
 
 
 async def run() -> None:
-    client = HyperliquidClient(VAULT_ADDRESS, USER_ADDRESS)
+    client = HyperliquidClient(settings.vault_address, settings.user_address)
     notifier = TelegramNotifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
     state = VaultState()
-    # Set by the /config "Restart bot" button or a persisted address update
-    # to end poll_loop's while loop and fall through to shutdown below,
-    # after which main() exits non-zero so systemd's Restart=on-failure
-    # starts a fresh process - the only way this bot picks up a changed
-    # VAULT_ADDRESS/USER_ADDRESS, since every piece of in-memory state is
-    # keyed to whichever vault/user the process started with.
+    # Set by the /config "Restart bot" button to end poll_loop's while loop
+    # and fall through to shutdown below, after which main() exits non-zero
+    # so systemd's Restart=on-failure starts a fresh process. Settings
+    # changes don't need this - they apply live (see _apply_config_changes).
     shutdown_event = asyncio.Event()
+    # Set by /config (restart or any settings change) to cut poll_loop's
+    # sleep short, so the change is applied right away rather than at the
+    # end of the current poll interval.
+    wake_event = asyncio.Event()
 
     application = Application.builder().bot(notifier.bot).build()
     application.bot_data["client"] = client
     application.bot_data["state"] = state
     application.bot_data["shutdown_event"] = shutdown_event
+    application.bot_data["wake_event"] = wake_event
     application.add_handler(
         CommandHandler(
             "vault", handle_status_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
@@ -1427,7 +1514,7 @@ async def run() -> None:
     await application.start()
     await application.updater.start_polling(drop_pending_updates=True)
     try:
-        await poll_loop(client, notifier, state, shutdown_event)
+        await poll_loop(client, notifier, state, shutdown_event, wake_event)
     finally:
         await application.updater.stop()
         await application.stop()
