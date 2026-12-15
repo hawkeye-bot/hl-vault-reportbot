@@ -631,9 +631,12 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
     hype_price = float(mid_prices.get("HYPE", 0) or 0)
     btc_price = float(mid_prices.get("BTC", 0) or 0)
     staked_value = staked_hype * hype_price if hype_price else None
-    vault_details = client.get_vault_details()
-    vault_equity = _user_equity(vault_details)
-    vault_all_time_pnl = _vault_all_time_pnl(vault_details)
+    # Vault rows are left out entirely while vault tracking is disabled.
+    vault_equity = vault_all_time_pnl = None
+    if settings.vault_tracking_enabled:
+        vault_details = client.get_vault_details()
+        vault_equity = _user_equity(vault_details)
+        vault_all_time_pnl = _vault_all_time_pnl(vault_details)
     earn_value = client.get_earn_value()
     eur_rate = _usd_to_eur_rate()
     hype_pair_name = client.get_spot_pair_name("HYPE")
