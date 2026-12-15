@@ -22,6 +22,7 @@ from src.config import (
     HEARTBEAT_FAST_INTERVAL_SECONDS,
     HEARTBEAT_INTERVAL_SECONDS,
     LIQUIDATION_WARN_THRESHOLD,
+    PERPS_TRACKING_ENABLED,
     POLL_INTERVAL_SECONDS,
     QUIET_HOURS_END,
     QUIET_HOURS_START,
@@ -29,6 +30,7 @@ from src.config import (
     TELEGRAM_CHAT_ID,
     USER_ADDRESS,
     VAULT_ADDRESS,
+    VAULT_TRACKING_ENABLED,
 )
 from src.chart import render_candles
 from src.hl_client import HyperliquidClient
@@ -70,9 +72,19 @@ log = logging.getLogger(__name__)
 # token in the URL path - keep it out of the journal.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-BOT_KEYBOARD = ReplyKeyboardMarkup(
-    [["/vault", "/perps"], ["/account", "/config"]], resize_keyboard=True, is_persistent=True
-)
+def _bot_keyboard() -> ReplyKeyboardMarkup:
+    """The persistent reply keyboard - /vault and /perps only appear while
+    their tracking is enabled (see /config)."""
+    status_row = [
+        cmd
+        for cmd, enabled in (("/vault", VAULT_TRACKING_ENABLED), ("/perps", PERPS_TRACKING_ENABLED))
+        if enabled
+    ]
+    rows = ([status_row] if status_row else []) + [["/account", "/config"]]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+BOT_KEYBOARD = _bot_keyboard()
 FIRST_ENTRY_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
 SELL_COVERAGE_GAP_STREAK_THRESHOLD = 3  # consecutive cycles before warning
 CHART_INTERVAL = "15m"
@@ -509,6 +521,11 @@ def _account_status_message(
 
 
 async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not VAULT_TRACKING_ENABLED:
+        await update.message.reply_text(
+            "Vault tracking is disabled - enable it via /config.", reply_markup=BOT_KEYBOARD
+        )
+        return
     client: HyperliquidClient = context.bot_data["client"]
     state: VaultState = context.bot_data["state"]
     text, positions, orders = _status_message("Vault Status", client, state)
@@ -536,6 +553,11 @@ async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAU
     button rather than folding into /vault, since these are two unrelated
     positions and the user wants to be able to request either on its own.
     """
+    if not PERPS_TRACKING_ENABLED:
+        await update.message.reply_text(
+            "Perps tracking is disabled - enable it via /config.", reply_markup=BOT_KEYBOARD
+        )
+        return
     client: HyperliquidClient = context.bot_data["client"]
     state: VaultState = context.bot_data["state"]
     text, positions, orders = _account_status_message("Perps Status", client, state)
@@ -688,6 +710,20 @@ def _config_menu_markup() -> InlineKeyboardMarkup:
             ],
             [InlineKeyboardButton("Show quiet hours", callback_data="config:show_quiet_hours")],
             [InlineKeyboardButton("Update quiet hours", callback_data="config:quiet_start")],
+            [
+                InlineKeyboardButton(
+                    f"Vault tracking: {'ON' if VAULT_TRACKING_ENABLED else 'OFF'} (tap to "
+                    f"{'disable' if VAULT_TRACKING_ENABLED else 'enable'})",
+                    callback_data="config:toggle_vault",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"Perps tracking: {'ON' if PERPS_TRACKING_ENABLED else 'OFF'} (tap to "
+                    f"{'disable' if PERPS_TRACKING_ENABLED else 'enable'})",
+                    callback_data="config:toggle_perps",
+                )
+            ],
         ]
     )
 
@@ -778,6 +814,22 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
                 [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
             ),
         )
+    elif action in ("toggle_vault", "toggle_perps"):
+        # Persisted and applied via restart, like every other setting: a
+        # side that was off has no fill cursor/order numbers/first-entry
+        # prices to resume from, so starting fresh (startup seeding, fill
+        # cursor at "now") is what keeps re-enabling from replaying
+        # everything that happened while it was off.
+        label, key, enabled = (
+            ("Vault", "VAULT_TRACKING_ENABLED", VAULT_TRACKING_ENABLED)
+            if action == "toggle_vault"
+            else ("Perps", "PERPS_TRACKING_ENABLED", PERPS_TRACKING_ENABLED)
+        )
+        set_key(find_dotenv(), key, "false" if enabled else "true")
+        await query.edit_message_text(
+            f"{label} tracking {'disabled' if enabled else 'enabled'}. Restarting bot to apply it..."
+        )
+        context.bot_data["shutdown_event"].set()
     elif action == "cancel":
         state.pending_config_update = None
         state.pending_quiet_hours_start = None
@@ -878,373 +930,387 @@ async def poll_loop(
     perp_coin_names = client.get_perp_coin_names()
 
     log.info("Starting vault monitor for %s", VAULT_ADDRESS)
-    startup_positions = client.get_open_positions()
-    startup_vault_value = _vault_value(client.get_margin_summary())
-    startup_equity = _user_equity(client.get_vault_details())
+    if VAULT_TRACKING_ENABLED:
+        startup_positions = client.get_open_positions()
+        startup_vault_value = _vault_value(client.get_margin_summary())
+        startup_equity = _user_equity(client.get_vault_details())
 
-    # Seed the true first-fill price for positions already open when the bot
-    # starts (e.g. after downtime) from fill history, so "Distance" is right
-    # even though we didn't watch this position open live. Falls back to the
-    # current blended entry price if the opening fill is older than the
-    # lookback window.
-    lookback_fills = client.get_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
-    for ap in startup_positions:
-        pos = ap.get("position", {})
-        coin = pos.get("coin")
-        if not coin or float(pos.get("szi", 0) or 0) == 0:
-            continue
-        open_price = find_position_open_price(lookback_fills, coin)
-        state.first_entry_price[coin] = (
-            open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
+        # Seed the true first-fill price for positions already open when the bot
+        # starts (e.g. after downtime) from fill history, so "Distance" is right
+        # even though we didn't watch this position open live. Falls back to the
+        # current blended entry price if the opening fill is older than the
+        # lookback window.
+        lookback_fills = client.get_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
+        for ap in startup_positions:
+            pos = ap.get("position", {})
+            coin = pos.get("coin")
+            if not coin or float(pos.get("szi", 0) or 0) == 0:
+                continue
+            open_price = find_position_open_price(lookback_fills, coin)
+            state.first_entry_price[coin] = (
+                open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
+            )
+
+        tracking_table = format_table([("Tracking", VAULT_ADDRESS), ("User", USER_ADDRESS)])
+        startup_open_orders = client.get_open_orders()
+        # Reuses the lookback_fills already fetched above for first_entry_price,
+        # rather than _update_order_numbers's own fetch, to avoid a duplicate
+        # API call at startup.
+        startup_coins = {
+            o.get("coin")
+            for o in startup_open_orders
+            if o.get("side") == "B" and not o.get("reduceOnly")
+        }
+        startup_active_coins = set(_active_coins(startup_positions))
+        startup_historical_sizes = {
+            coin: historical_order_sizes(lookback_fills, coin) if coin in startup_active_coins else []
+            for coin in startup_coins
+        }
+        state.order_numbers = assign_order_numbers(
+            startup_open_orders, state.order_numbers, startup_historical_sizes
+        )
+        startup_orders = format_open_orders(
+            startup_open_orders,
+            state.first_entry_price,
+            startup_vault_value,
+            startup_equity,
+        )
+        await notifier.send(
+            f"<b>Vault monitor started</b>\n{tracking_table}\n\n"
+            f"{format_position_status(startup_positions, startup_vault_value, startup_equity, _sell_price_by_coin(startup_open_orders), _pending_entry_coin(startup_positions, startup_open_orders))}\n\n"
+            f"<b>Open orders</b>\n{startup_orders}",
+            reply_markup=BOT_KEYBOARD,
         )
 
-    tracking_table = format_table([("Tracking", VAULT_ADDRESS), ("User", USER_ADDRESS)])
-    startup_open_orders = client.get_open_orders()
-    # Reuses the lookback_fills already fetched above for first_entry_price,
-    # rather than _update_order_numbers's own fetch, to avoid a duplicate
-    # API call at startup.
-    startup_coins = {
-        o.get("coin")
-        for o in startup_open_orders
-        if o.get("side") == "B" and not o.get("reduceOnly")
-    }
-    startup_active_coins = set(_active_coins(startup_positions))
-    startup_historical_sizes = {
-        coin: historical_order_sizes(lookback_fills, coin) if coin in startup_active_coins else []
-        for coin in startup_coins
-    }
-    state.order_numbers = assign_order_numbers(
-        startup_open_orders, state.order_numbers, startup_historical_sizes
-    )
-    startup_orders = format_open_orders(
-        startup_open_orders,
-        state.first_entry_price,
-        startup_vault_value,
-        startup_equity,
-    )
-    await notifier.send(
-        f"<b>Vault monitor started</b>\n{tracking_table}\n\n"
-        f"{format_position_status(startup_positions, startup_vault_value, startup_equity, _sell_price_by_coin(startup_open_orders), _pending_entry_coin(startup_positions, startup_open_orders))}\n\n"
-        f"<b>Open orders</b>\n{startup_orders}",
-        reply_markup=BOT_KEYBOARD,
-    )
+    if PERPS_TRACKING_ENABLED:
+        # Same startup seeding as above, but for USER_ADDRESS's own direct perp
+        # positions ("Perps") - a separate trading bot on this account, running
+        # a DCA ladder closely resembling the vault's, unrelated to the vault
+        # itself. user_fills_by_time returns both perp and spot fills with no
+        # asset-class field, so this is filtered to perp_coin_names to exclude
+        # spot fills (e.g. HYPE DCA).
+        startup_account_positions = client.get_user_open_positions()
+        startup_account_value = client.get_user_account_equity()
+        lookback_user_fills = [
+            f for f in client.get_user_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
+            if f.get("coin") in perp_coin_names
+        ]
+        for ap in startup_account_positions:
+            pos = ap.get("position", {})
+            coin = pos.get("coin")
+            if not coin or float(pos.get("szi", 0) or 0) == 0:
+                continue
+            open_price = find_position_open_price(lookback_user_fills, coin)
+            state.account_first_entry_price[coin] = (
+                open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
+            )
 
-    # Same startup seeding as above, but for USER_ADDRESS's own direct perp
-    # positions ("Perps") - a separate trading bot on this account, running
-    # a DCA ladder closely resembling the vault's, unrelated to the vault
-    # itself. user_fills_by_time returns both perp and spot fills with no
-    # asset-class field, so this is filtered to perp_coin_names to exclude
-    # spot fills (e.g. HYPE DCA).
-    startup_account_positions = client.get_user_open_positions()
-    startup_account_value = client.get_user_account_equity()
-    lookback_user_fills = [
-        f for f in client.get_user_fills_since(int(time.time() * 1000) - FIRST_ENTRY_LOOKBACK_MS)
-        if f.get("coin") in perp_coin_names
-    ]
-    for ap in startup_account_positions:
-        pos = ap.get("position", {})
-        coin = pos.get("coin")
-        if not coin or float(pos.get("szi", 0) or 0) == 0:
-            continue
-        open_price = find_position_open_price(lookback_user_fills, coin)
-        state.account_first_entry_price[coin] = (
-            open_price if open_price is not None else float(pos.get("entryPx", 0) or 0)
+        startup_account_open_orders = [
+            o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
+        ]
+        startup_account_coins = {
+            o.get("coin")
+            for o in startup_account_open_orders
+            if o.get("side") == "B" and not o.get("reduceOnly")
+        }
+        startup_account_active_coins = set(_active_coins(startup_account_positions))
+        startup_account_historical_sizes = {
+            coin: historical_order_sizes(lookback_user_fills, coin)
+            if coin in startup_account_active_coins
+            else []
+            for coin in startup_account_coins
+        }
+        state.account_order_numbers = assign_order_numbers(
+            startup_account_open_orders, state.account_order_numbers, startup_account_historical_sizes
         )
-
-    startup_account_open_orders = [
-        o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
-    ]
-    startup_account_coins = {
-        o.get("coin")
-        for o in startup_account_open_orders
-        if o.get("side") == "B" and not o.get("reduceOnly")
-    }
-    startup_account_active_coins = set(_active_coins(startup_account_positions))
-    startup_account_historical_sizes = {
-        coin: historical_order_sizes(lookback_user_fills, coin)
-        if coin in startup_account_active_coins
-        else []
-        for coin in startup_account_coins
-    }
-    state.account_order_numbers = assign_order_numbers(
-        startup_account_open_orders, state.account_order_numbers, startup_account_historical_sizes
-    )
-    startup_account_orders = format_open_orders(
-        startup_account_open_orders,
-        state.account_first_entry_price,
-        startup_account_value,
-        startup_account_value,
-    )
-    await notifier.send(
-        f"<b>Perps monitor started</b>\n"
-        f"{format_table([('Tracking', USER_ADDRESS)])}\n\n"
-        f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
-        f"<b>Open orders</b>\n{startup_account_orders}",
-        reply_markup=BOT_KEYBOARD,
-    )
+        startup_account_orders = format_open_orders(
+            startup_account_open_orders,
+            state.account_first_entry_price,
+            startup_account_value,
+            startup_account_value,
+        )
+        await notifier.send(
+            f"<b>Perps monitor started</b>\n"
+            f"{format_table([('Tracking', USER_ADDRESS)])}\n\n"
+            f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
+            f"<b>Open orders</b>\n{startup_account_orders}",
+            reply_markup=BOT_KEYBOARD,
+        )
+    if not VAULT_TRACKING_ENABLED and not PERPS_TRACKING_ENABLED:
+        # Neither startup message above went out - still confirm the
+        # (re)start and push the trimmed reply keyboard.
+        await notifier.send(
+            "<b>Monitor started</b>\n<i>Vault and perps tracking are both disabled - "
+            "enable either via /config.</i>",
+            reply_markup=BOT_KEYBOARD,
+        )
     _sd_notify("READY=1")
 
     while not shutdown_event.is_set():
         try:
-            margin = client.get_margin_summary()
-            vault_value = _vault_value(margin)
-            equity = _user_equity(client.get_vault_details())
-            orders = client.get_open_orders()
-            positions = client.get_open_positions()
-            _update_order_numbers(client, state, orders, positions)
-            _update_single_buy_order_tracking(state, orders)
+            if VAULT_TRACKING_ENABLED:
+                margin = client.get_margin_summary()
+                vault_value = _vault_value(margin)
+                equity = _user_equity(client.get_vault_details())
+                orders = client.get_open_orders()
+                positions = client.get_open_positions()
+                _update_order_numbers(client, state, orders, positions)
+                _update_single_buy_order_tracking(state, orders)
 
-            # Liquidation warning
-            ratio = _margin_buffer(client.get_maintenance_margin(), vault_value)
-            if ratio is not None:
-                if ratio < LIQUIDATION_WARN_THRESHOLD and not state.liquidation_warned:
-                    rows = [
-                        ("Margin buffer", f"{ratio:.1%}"),
-                        ("Threshold", f"{LIQUIDATION_WARN_THRESHOLD:.1%}"),
-                    ]
-                    if equity is not None:
-                        rows.append(("Equity", f"${equity:,.2f}"))
-                    await notifier.send(
-                        f"<b>Vault Liquidation warning</b>\n{format_table(rows)}", force=True
+                # Liquidation warning
+                ratio = _margin_buffer(client.get_maintenance_margin(), vault_value)
+                if ratio is not None:
+                    if ratio < LIQUIDATION_WARN_THRESHOLD and not state.liquidation_warned:
+                        rows = [
+                            ("Margin buffer", f"{ratio:.1%}"),
+                            ("Threshold", f"{LIQUIDATION_WARN_THRESHOLD:.1%}"),
+                        ]
+                        if equity is not None:
+                            rows.append(("Equity", f"${equity:,.2f}"))
+                        await notifier.send(
+                            f"<b>Vault Liquidation warning</b>\n{format_table(rows)}", force=True
+                        )
+                        state.liquidation_warned = True
+                    elif ratio >= LIQUIDATION_WARN_THRESHOLD:
+                        state.liquidation_warned = False
+
+                # New fills, oldest first so a burst between polls posts in order;
+                # partial fills of the same order are grouped into one message
+                entry_price_by_coin = _entry_price_by_coin(positions)
+                new_fills = client.get_fills_since(last_fill_time_ms)
+                unseen = [f for f in new_fills if f.get("hash") not in state.seen_fill_hashes]
+                unseen.sort(key=lambda f: f.get("time", 0))
+                for group in group_fills_by_order(unseen):
+                    for fill in group:
+                        state.seen_fill_hashes.add(fill.get("hash"))
+                    coin = group[0].get("coin")
+
+                    # Remember the price that opened this position from flat, so a
+                    # buy's "Distance" can reference the original entry rather than
+                    # the blended average that shifts with every DCA
+                    if group[0].get("side") == "B" and float(group[0].get("startPosition", 0) or 0) == 0:
+                        state.first_entry_price[coin] = float(group[0].get("px", 0) or 0)
+
+                    stuck_since = state.single_buy_order_since.get(coin)
+                    stuck_hours = (time.monotonic() - stuck_since) / 3600 if stuck_since else None
+
+                    # Once a coin's first loss-realizing sell shows up, keep every
+                    # fill since (any side) so later messages can show the full
+                    # episode, not just this one fill
+                    if is_loss_realizing_sell(group) and coin not in state.unstuck_episode_fills:
+                        state.unstuck_episode_fills[coin] = []
+                    if coin in state.unstuck_episode_fills:
+                        state.unstuck_episode_fills[coin].append(group)
+
+                    msg = format_fill(
+                        group,
+                        vault_value,
+                        equity,
+                        entry_price_by_coin.get(coin),
+                        state.first_entry_price.get(coin),
+                        stuck_hours,
+                        source="Vault",
                     )
-                    state.liquidation_warned = True
-                elif ratio >= LIQUIDATION_WARN_THRESHOLD:
-                    state.liquidation_warned = False
+                    episode = state.unstuck_episode_fills.get(coin)
+                    if episode and len(episode) > 1:
+                        msg += f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(episode)}"
 
-            # New fills, oldest first so a burst between polls posts in order;
-            # partial fills of the same order are grouped into one message
-            entry_price_by_coin = _entry_price_by_coin(positions)
-            new_fills = client.get_fills_since(last_fill_time_ms)
-            unseen = [f for f in new_fills if f.get("hash") not in state.seen_fill_hashes]
-            unseen.sort(key=lambda f: f.get("time", 0))
-            for group in group_fills_by_order(unseen):
-                for fill in group:
-                    state.seen_fill_hashes.add(fill.get("hash"))
-                coin = group[0].get("coin")
+                    # Buy fills also get the same "Open orders" table shown in
+                    # /vault/heartbeat, so it's clear what's still left in the
+                    # ladder right after one of its rungs just filled - `orders`
+                    # already reflects the post-fill state (fetched fresh this
+                    # cycle, after the fill happened on the exchange).
+                    if group[0].get("side") == "B":
+                        msg += (
+                            f"\n\n<b>Open orders</b>\n"
+                            f"{format_open_orders(orders, state.first_entry_price, vault_value, equity)}"
+                        )
 
-                # Remember the price that opened this position from flat, so a
-                # buy's "Distance" can reference the original entry rather than
-                # the blended average that shifts with every DCA
-                if group[0].get("side") == "B" and float(group[0].get("startPosition", 0) or 0) == 0:
-                    state.first_entry_price[coin] = float(group[0].get("px", 0) or 0)
-
-                stuck_since = state.single_buy_order_since.get(coin)
-                stuck_hours = (time.monotonic() - stuck_since) / 3600 if stuck_since else None
-
-                # Once a coin's first loss-realizing sell shows up, keep every
-                # fill since (any side) so later messages can show the full
-                # episode, not just this one fill
-                if is_loss_realizing_sell(group) and coin not in state.unstuck_episode_fills:
-                    state.unstuck_episode_fills[coin] = []
-                if coin in state.unstuck_episode_fills:
-                    state.unstuck_episode_fills[coin].append(group)
-
-                msg = format_fill(
-                    group,
-                    vault_value,
-                    equity,
-                    entry_price_by_coin.get(coin),
-                    state.first_entry_price.get(coin),
-                    stuck_hours,
-                    source="Vault",
-                )
-                episode = state.unstuck_episode_fills.get(coin)
-                if episode and len(episode) > 1:
-                    msg += f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(episode)}"
-
-                # Buy fills also get the same "Open orders" table shown in
-                # /vault/heartbeat, so it's clear what's still left in the
-                # ladder right after one of its rungs just filled - `orders`
-                # already reflects the post-fill state (fetched fresh this
-                # cycle, after the fill happened on the exchange).
-                if group[0].get("side") == "B":
-                    msg += (
-                        f"\n\n<b>Open orders</b>\n"
-                        f"{format_open_orders(orders, state.first_entry_price, vault_value, equity)}"
+                    # A chart gives a feel for what the market's been doing
+                    # without opening a separate app, for both sides now - a
+                    # sell fill's chart still shows the position's earlier buy
+                    # fills (scoped to this cycle), so it reads as the trade's
+                    # full buy-and-sell history, not just this one exit.
+                    chart = await _render_chart(
+                        client, coin, orders, state.order_numbers, entry_price_by_coin
                     )
 
-                # A chart gives a feel for what the market's been doing
-                # without opening a separate app, for both sides now - a
-                # sell fill's chart still shows the position's earlier buy
-                # fills (scoped to this cycle), so it reads as the trade's
-                # full buy-and-sell history, not just this one exit.
-                chart = await _render_chart(
-                    client, coin, orders, state.order_numbers, entry_price_by_coin
-                )
+                    log.info("Fill: %s", msg)
+                    if chart:
+                        await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
+                    else:
+                        await notifier.send(msg, force=True)
 
-                log.info("Fill: %s", msg)
-                if chart:
-                    await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
+                    if position_after_fills(group) == 0:
+                        state.first_entry_price.pop(coin, None)
+                        state.unstuck_episode_fills.pop(coin, None)
+                if unseen:
+                    last_fill_time_ms = int(time.time() * 1000)
+
+            if PERPS_TRACKING_ENABLED:
+                # Same fill handling, but for USER_ADDRESS's own direct perp
+                # trading ("Perps") - a separate trading bot on this account,
+                # running a DCA ladder closely resembling the vault's, reported
+                # in its own messages (format_fill's `source` marker) rather
+                # than mixed in with the vault's.
+                # Equity from the unified-account USDC pool, not the perp
+                # margin summary's accountValue - see get_user_account_equity.
+                account_value = client.get_user_account_equity()
+
+                # Same liquidation warning as the vault's, scoped to this
+                # account's own maintenance margin and equity.
+                account_ratio = _margin_buffer(client.get_user_maintenance_margin(), account_value)
+                if account_ratio is not None:
+                    if account_ratio < LIQUIDATION_WARN_THRESHOLD and not state.account_liquidation_warned:
+                        rows = [
+                            ("Margin buffer", f"{account_ratio:.1%}"),
+                            ("Threshold", f"{LIQUIDATION_WARN_THRESHOLD:.1%}"),
+                        ]
+                        if account_value is not None:
+                            rows.append(("Equity", f"${account_value:,.2f}"))
+                        await notifier.send(
+                            f"<b>Perps Liquidation warning</b>\n{format_table(rows)}", force=True
+                        )
+                        state.account_liquidation_warned = True
+                    elif account_ratio >= LIQUIDATION_WARN_THRESHOLD:
+                        state.account_liquidation_warned = False
+
+                account_orders = [
+                    o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
+                ]
+                account_positions = client.get_user_open_positions()
+                _update_account_order_numbers(
+                    client, state, perp_coin_names, account_orders, account_positions
+                )
+                _update_account_single_buy_order_tracking(state, account_orders)
+                account_entry_price_by_coin = _entry_price_by_coin(account_positions)
+                new_user_fills = [
+                    f
+                    for f in client.get_user_fills_since(last_user_fill_time_ms)
+                    if f.get("coin") in perp_coin_names
+                ]
+                unseen_user = [
+                    f for f in new_user_fills if f.get("hash") not in state.seen_fill_hashes
+                ]
+                unseen_user.sort(key=lambda f: f.get("time", 0))
+                for group in group_fills_by_order(unseen_user):
+                    for fill in group:
+                        state.seen_fill_hashes.add(fill.get("hash"))
+                    coin = group[0].get("coin")
+
+                    if group[0].get("side") == "B" and float(group[0].get("startPosition", 0) or 0) == 0:
+                        state.account_first_entry_price[coin] = float(group[0].get("px", 0) or 0)
+
+                    account_stuck_since = state.account_single_buy_order_since.get(coin)
+                    account_stuck_hours = (
+                        (time.monotonic() - account_stuck_since) / 3600
+                        if account_stuck_since
+                        else None
+                    )
+
+                    # Same auto-unstuck episode tracking as the vault's - this
+                    # account's own bot runs the same mechanism.
+                    if (
+                        is_loss_realizing_sell(group)
+                        and coin not in state.account_unstuck_episode_fills
+                    ):
+                        state.account_unstuck_episode_fills[coin] = []
+                    if coin in state.account_unstuck_episode_fills:
+                        state.account_unstuck_episode_fills[coin].append(group)
+
+                    msg = format_fill(
+                        group,
+                        account_value,
+                        account_value,
+                        account_entry_price_by_coin.get(coin),
+                        state.account_first_entry_price.get(coin),
+                        stuck_hours=account_stuck_hours,
+                        source="Perps",
+                    )
+                    account_episode = state.account_unstuck_episode_fills.get(coin)
+                    if account_episode and len(account_episode) > 1:
+                        msg += (
+                            f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(account_episode)}"
+                        )
+
+                    if group[0].get("side") == "B":
+                        msg += (
+                            f"\n\n<b>Open orders</b>\n"
+                            f"{format_open_orders(account_orders, state.account_first_entry_price, account_value, account_value)}"
+                        )
+
+                    chart = await _render_account_chart(
+                        client, coin, account_orders, state.account_order_numbers, account_entry_price_by_coin
+                    )
+
+                    log.info("Perps fill: %s", msg)
+                    if chart:
+                        await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
+                    else:
+                        await notifier.send(msg, force=True)
+
+                    if position_after_fills(group) == 0:
+                        state.account_first_entry_price.pop(coin, None)
+                        state.account_unstuck_episode_fills.pop(coin, None)
+                if unseen_user:
+                    last_user_fill_time_ms = int(time.time() * 1000)
+
+            if VAULT_TRACKING_ENABLED:
+                # A long position whose resting sell orders don't add up to its full
+                # size can mean the vault's trading bot is offline or stuck (e.g. a
+                # DCA fill grew the position but the old sell order was never
+                # resized); skip for the cycle any fill (buy or sell) happens, since
+                # the trading bot needs a moment to resize/replace its sell order
+                # after moving the position, and the positions/orders endpoints can
+                # also be transiently out of sync with each other right after a fill.
+                # Beyond that, require the gap to persist for several consecutive
+                # cycles before warning, since it's often resolved by the next
+                # cycle on its own.
+                gap = find_sell_coverage_gap(positions, orders)
+                should_warn = gap is not None and not unseen
+                if should_warn:
+                    state.sell_coverage_gap_streak += 1
                 else:
-                    await notifier.send(msg, force=True)
+                    state.sell_coverage_gap_streak = 0
+                    state.sell_coverage_warned = False
 
-                if position_after_fills(group) == 0:
-                    state.first_entry_price.pop(coin, None)
-                    state.unstuck_episode_fills.pop(coin, None)
-            if unseen:
-                last_fill_time_ms = int(time.time() * 1000)
-
-            # Same fill handling, but for USER_ADDRESS's own direct perp
-            # trading ("Perps") - a separate trading bot on this account,
-            # running a DCA ladder closely resembling the vault's, reported
-            # in its own messages (format_fill's `source` marker) rather
-            # than mixed in with the vault's.
-            # Equity from the unified-account USDC pool, not the perp
-            # margin summary's accountValue - see get_user_account_equity.
-            account_value = client.get_user_account_equity()
-
-            # Same liquidation warning as the vault's, scoped to this
-            # account's own maintenance margin and equity.
-            account_ratio = _margin_buffer(client.get_user_maintenance_margin(), account_value)
-            if account_ratio is not None:
-                if account_ratio < LIQUIDATION_WARN_THRESHOLD and not state.account_liquidation_warned:
-                    rows = [
-                        ("Margin buffer", f"{account_ratio:.1%}"),
-                        ("Threshold", f"{LIQUIDATION_WARN_THRESHOLD:.1%}"),
-                    ]
-                    if account_value is not None:
-                        rows.append(("Equity", f"${account_value:,.2f}"))
-                    await notifier.send(
-                        f"<b>Perps Liquidation warning</b>\n{format_table(rows)}", force=True
-                    )
-                    state.account_liquidation_warned = True
-                elif account_ratio >= LIQUIDATION_WARN_THRESHOLD:
-                    state.account_liquidation_warned = False
-
-            account_orders = [
-                o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names
-            ]
-            account_positions = client.get_user_open_positions()
-            _update_account_order_numbers(
-                client, state, perp_coin_names, account_orders, account_positions
-            )
-            _update_account_single_buy_order_tracking(state, account_orders)
-            account_entry_price_by_coin = _entry_price_by_coin(account_positions)
-            new_user_fills = [
-                f
-                for f in client.get_user_fills_since(last_user_fill_time_ms)
-                if f.get("coin") in perp_coin_names
-            ]
-            unseen_user = [
-                f for f in new_user_fills if f.get("hash") not in state.seen_fill_hashes
-            ]
-            unseen_user.sort(key=lambda f: f.get("time", 0))
-            for group in group_fills_by_order(unseen_user):
-                for fill in group:
-                    state.seen_fill_hashes.add(fill.get("hash"))
-                coin = group[0].get("coin")
-
-                if group[0].get("side") == "B" and float(group[0].get("startPosition", 0) or 0) == 0:
-                    state.account_first_entry_price[coin] = float(group[0].get("px", 0) or 0)
-
-                account_stuck_since = state.account_single_buy_order_since.get(coin)
-                account_stuck_hours = (
-                    (time.monotonic() - account_stuck_since) / 3600
-                    if account_stuck_since
-                    else None
-                )
-
-                # Same auto-unstuck episode tracking as the vault's - this
-                # account's own bot runs the same mechanism.
                 if (
-                    is_loss_realizing_sell(group)
-                    and coin not in state.account_unstuck_episode_fills
+                    should_warn
+                    and state.sell_coverage_gap_streak >= SELL_COVERAGE_GAP_STREAK_THRESHOLD
+                    and not state.sell_coverage_warned
                 ):
-                    state.account_unstuck_episode_fills[coin] = []
-                if coin in state.account_unstuck_episode_fills:
-                    state.account_unstuck_episode_fills[coin].append(group)
-
-                msg = format_fill(
-                    group,
-                    account_value,
-                    account_value,
-                    account_entry_price_by_coin.get(coin),
-                    state.account_first_entry_price.get(coin),
-                    stuck_hours=account_stuck_hours,
-                    source="Perps",
-                )
-                account_episode = state.account_unstuck_episode_fills.get(coin)
-                if account_episode and len(account_episode) > 1:
-                    msg += (
-                        f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(account_episode)}"
+                    await notifier.send(
+                        f"🚨 <b>Vault Sell order mismatch</b>\n{format_sell_coverage_gap(gap)}\n"
+                        f"<i>The bot trading this vault may be offline.</i>",
+                        force=True,
                     )
+                    state.sell_coverage_warned = True
 
-                if group[0].get("side") == "B":
-                    msg += (
-                        f"\n\n<b>Open orders</b>\n"
-                        f"{format_open_orders(account_orders, state.account_first_entry_price, account_value, account_value)}"
-                    )
-
-                chart = await _render_account_chart(
-                    client, coin, account_orders, state.account_order_numbers, account_entry_price_by_coin
-                )
-
-                log.info("Perps fill: %s", msg)
-                if chart:
-                    await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
+            if PERPS_TRACKING_ENABLED:
+                # Same sell-coverage-gap check as the vault's, scoped to this
+                # account's own positions/orders - skipped for a cycle in which
+                # any of this account's own fills just happened, for the same
+                # reason as the vault's (the trading bot needs a moment to
+                # resize orders after a fill).
+                account_gap = find_sell_coverage_gap(account_positions, account_orders)
+                account_should_warn = account_gap is not None and not unseen_user
+                if account_should_warn:
+                    state.account_sell_coverage_gap_streak += 1
                 else:
-                    await notifier.send(msg, force=True)
+                    state.account_sell_coverage_gap_streak = 0
+                    state.account_sell_coverage_warned = False
 
-                if position_after_fills(group) == 0:
-                    state.account_first_entry_price.pop(coin, None)
-                    state.account_unstuck_episode_fills.pop(coin, None)
-            if unseen_user:
-                last_user_fill_time_ms = int(time.time() * 1000)
-
-            # A long position whose resting sell orders don't add up to its full
-            # size can mean the vault's trading bot is offline or stuck (e.g. a
-            # DCA fill grew the position but the old sell order was never
-            # resized); skip for the cycle any fill (buy or sell) happens, since
-            # the trading bot needs a moment to resize/replace its sell order
-            # after moving the position, and the positions/orders endpoints can
-            # also be transiently out of sync with each other right after a fill.
-            # Beyond that, require the gap to persist for several consecutive
-            # cycles before warning, since it's often resolved by the next
-            # cycle on its own.
-            gap = find_sell_coverage_gap(positions, orders)
-            should_warn = gap is not None and not unseen
-            if should_warn:
-                state.sell_coverage_gap_streak += 1
-            else:
-                state.sell_coverage_gap_streak = 0
-                state.sell_coverage_warned = False
-
-            if (
-                should_warn
-                and state.sell_coverage_gap_streak >= SELL_COVERAGE_GAP_STREAK_THRESHOLD
-                and not state.sell_coverage_warned
-            ):
-                await notifier.send(
-                    f"🚨 <b>Vault Sell order mismatch</b>\n{format_sell_coverage_gap(gap)}\n"
-                    f"<i>The bot trading this vault may be offline.</i>",
-                    force=True,
-                )
-                state.sell_coverage_warned = True
-
-            # Same sell-coverage-gap check as the vault's, scoped to this
-            # account's own positions/orders - skipped for a cycle in which
-            # any of this account's own fills just happened, for the same
-            # reason as the vault's (the trading bot needs a moment to
-            # resize orders after a fill).
-            account_gap = find_sell_coverage_gap(account_positions, account_orders)
-            account_should_warn = account_gap is not None and not unseen_user
-            if account_should_warn:
-                state.account_sell_coverage_gap_streak += 1
-            else:
-                state.account_sell_coverage_gap_streak = 0
-                state.account_sell_coverage_warned = False
-
-            if (
-                account_should_warn
-                and state.account_sell_coverage_gap_streak >= SELL_COVERAGE_GAP_STREAK_THRESHOLD
-                and not state.account_sell_coverage_warned
-            ):
-                await notifier.send(
-                    f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap)}\n"
-                    f"<i>The bot trading this account's perps may be offline.</i>",
-                    force=True,
-                )
-                state.account_sell_coverage_warned = True
+                if (
+                    account_should_warn
+                    and state.account_sell_coverage_gap_streak >= SELL_COVERAGE_GAP_STREAK_THRESHOLD
+                    and not state.account_sell_coverage_warned
+                ):
+                    await notifier.send(
+                        f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap)}\n"
+                        f"<i>The bot trading this account's perps may be offline.</i>",
+                        force=True,
+                    )
+                    state.account_sell_coverage_warned = True
 
             # Heartbeat: prove we're still alive if nothing else has posted in a
             # while. Runs on a shorter interval whenever some open position
@@ -1253,33 +1319,46 @@ async def poll_loop(
             # run dry while over-extended. One combined, chart-less summary
             # of both the vault and perps - /vault and /perps are there for
             # the full tables and charts.
-            fast = needs_fast_heartbeat(positions, orders, vault_value) or needs_fast_heartbeat(
-                account_positions, account_orders, account_value
+            # A side whose tracking is disabled in /config is left out
+            # entirely - neither its section nor its PnL glance, nor can it
+            # trigger the fast interval.
+            fast = (
+                VAULT_TRACKING_ENABLED and needs_fast_heartbeat(positions, orders, vault_value)
+            ) or (
+                PERPS_TRACKING_ENABLED
+                and needs_fast_heartbeat(account_positions, account_orders, account_value)
             )
             heartbeat_interval = (
                 HEARTBEAT_FAST_INTERVAL_SECONDS if fast else HEARTBEAT_INTERVAL_SECONDS
             )
             silence = time.monotonic() - notifier.last_sent_at
             if silence >= heartbeat_interval:
-                vault_fraction = (
-                    equity / vault_value if vault_value and equity is not None else None
-                )
-                summary = format_combined_summary(
-                    summary_rows(positions, orders, equity, vault_value, vault_fraction),
-                    summary_rows(account_positions, account_orders, account_value, account_value),
-                )
                 header = "⚡ <b>Heartbeat</b>" if fast else "<b>Heartbeat</b>"
-                # PnL of both sides first, as one short plain-text line, so
-                # it's readable in a watch notification preview without the
-                # table below.
-                glance = format_pnl_glance_line(
-                    pnl_glance(positions, vault_fraction),
-                    pnl_glance(account_positions),
-                )
-                await notifier.send(
-                    f"{glance}\n{header}\n{summary}",
-                    reply_markup=BOT_KEYBOARD,
-                )
+                if VAULT_TRACKING_ENABLED or PERPS_TRACKING_ENABLED:
+                    vault_rows = vault_pnl = None
+                    if VAULT_TRACKING_ENABLED:
+                        vault_fraction = (
+                            equity / vault_value if vault_value and equity is not None else None
+                        )
+                        vault_rows = summary_rows(
+                            positions, orders, equity, vault_value, vault_fraction
+                        )
+                        vault_pnl = pnl_glance(positions, vault_fraction)
+                    perps_rows = perps_pnl = None
+                    if PERPS_TRACKING_ENABLED:
+                        perps_rows = summary_rows(
+                            account_positions, account_orders, account_value, account_value
+                        )
+                        perps_pnl = pnl_glance(account_positions)
+                    # PnL of the tracked side(s) first, as one short
+                    # plain-text line, so it's readable in a watch
+                    # notification preview without the table below.
+                    glance = format_pnl_glance_line(vault_pnl, perps_pnl)
+                    summary = format_combined_summary(vault_rows, perps_rows)
+                    text = f"{glance}\n{header}\n{summary}"
+                else:
+                    text = f"{header}\n<i>Vault and perps tracking are both disabled.</i>"
+                await notifier.send(text, reply_markup=BOT_KEYBOARD)
 
         except Exception as exc:
             log.error("Poll error: %s", exc)

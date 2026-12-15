@@ -845,19 +845,35 @@ def pnl_glance(asset_positions: list[dict], fraction: float | None = 1.0) -> str
     return f"{sign}${abs(pnl):,.2f}"
 
 
-def format_pnl_glance_line(vault_pnl: str, perps_pnl: str) -> str:
-    """One short plain-text line with both sides' PnL, placed at the very top
-    of the heartbeat so it fits a smartwatch notification preview."""
-    return f"Vault {vault_pnl} | Perps {perps_pnl}"
+def format_pnl_glance_line(vault_pnl: str | None, perps_pnl: str | None) -> str:
+    """One short plain-text line with each tracked side's PnL, placed at the
+    very top of the heartbeat so it fits a smartwatch notification preview.
+    A side passed as None (tracking disabled) is left out."""
+    parts = []
+    if vault_pnl is not None:
+        parts.append(f"Vault {vault_pnl}")
+    if perps_pnl is not None:
+        parts.append(f"Perps {perps_pnl}")
+    return " | ".join(parts)
 
 
 def format_combined_summary(
-    vault_rows: list[tuple[str, str]], perps_rows: list[tuple[str, str]]
+    vault_rows: list[tuple[str, str]] | None, perps_rows: list[tuple[str, str]] | None
 ) -> str:
     """One table holding both summary_rows sections, so their columns line
-    up, with a blank line between the two.
+    up, with a blank line between the two. A side passed as None (tracking
+    disabled) is left out, along with its section header.
     """
-    rows = [("VAULT", "")] + vault_rows + [("", ""), ("PERPS", "")] + perps_rows
+    sections = []
+    if vault_rows is not None:
+        sections.append([("VAULT", "")] + vault_rows)
+    if perps_rows is not None:
+        sections.append([("PERPS", "")] + perps_rows)
+    rows: list[tuple[str, str]] = []
+    for i, section in enumerate(sections):
+        if i:
+            rows.append(("", ""))
+        rows += section
     return format_table(rows)
 
 
