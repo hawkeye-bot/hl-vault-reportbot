@@ -9,6 +9,7 @@ import time
 import requests
 from dotenv import find_dotenv, set_key
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -258,6 +259,26 @@ def _sell_price_by_coin(orders: list[dict]) -> dict[str, float]:
         if coin and (coin not in prices or price < prices[coin]):
             prices[coin] = price
     return prices
+
+
+REPLY_RETRY_DELAY_SECONDS = 3
+
+
+async def _reply_with_retry(send) -> None:
+    """Run a command reply (`send`: a no-arg coroutine function wrapping
+    reply_text/reply_photo), retrying once on a network error. The Pi's
+    connection drops out briefly now and then; without this, a /perps or
+    /vault reply that hit one was silently lost. TimedOut is not retried:
+    the request may have reached Telegram, and a retry could duplicate it.
+    """
+    try:
+        await send()
+    except TimedOut:
+        raise
+    except NetworkError as exc:
+        log.warning("Reply failed (%s), retrying in %ss", exc, REPLY_RETRY_DELAY_SECONDS)
+        await asyncio.sleep(REPLY_RETRY_DELAY_SECONDS)
+        await send()
 
 
 def _active_coins(positions: list[dict]) -> list[str]:
@@ -526,15 +547,19 @@ async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TY
     text, positions, orders = _status_message("Vault Status", client, state)
 
     async def send_text(t: str) -> None:
-        await update.message.reply_text(t, parse_mode="HTML", reply_markup=_bot_keyboard())
+        await _reply_with_retry(
+            lambda: update.message.reply_text(t, parse_mode="HTML", reply_markup=_bot_keyboard())
+        )
 
     async def send_photo(photo: bytes, caption: str) -> None:
-        await update.message.reply_photo(
-            photo,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=_bot_keyboard(),
-            show_caption_above_media=True,
+        await _reply_with_retry(
+            lambda: update.message.reply_photo(
+                photo,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=_bot_keyboard(),
+                show_caption_above_media=True,
+            )
         )
 
     await _send_status(
@@ -558,15 +583,19 @@ async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAU
     text, positions, orders = _account_status_message("Perps Status", client, state)
 
     async def send_text(t: str) -> None:
-        await update.message.reply_text(t, parse_mode="HTML", reply_markup=_bot_keyboard())
+        await _reply_with_retry(
+            lambda: update.message.reply_text(t, parse_mode="HTML", reply_markup=_bot_keyboard())
+        )
 
     async def send_photo(photo: bytes, caption: str) -> None:
-        await update.message.reply_photo(
-            photo,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=_bot_keyboard(),
-            show_caption_above_media=True,
+        await _reply_with_retry(
+            lambda: update.message.reply_photo(
+                photo,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=_bot_keyboard(),
+                show_caption_above_media=True,
+            )
         )
 
     await _send_account_status(
@@ -664,15 +693,21 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
     text = f"<b>Account</b>\n{summary}"
     chart = await _render_spot_chart(client, "HYPE")
     if chart:
-        await update.message.reply_photo(
-            chart,
-            caption=text,
-            parse_mode="HTML",
-            reply_markup=_bot_keyboard(),
-            show_caption_above_media=True,
+        await _reply_with_retry(
+            lambda: update.message.reply_photo(
+                chart,
+                caption=text,
+                parse_mode="HTML",
+                reply_markup=_bot_keyboard(),
+                show_caption_above_media=True,
+            )
         )
     else:
-        await update.message.reply_text(text, parse_mode="HTML", reply_markup=_bot_keyboard())
+        await _reply_with_retry(
+            lambda: update.message.reply_text(
+                text, parse_mode="HTML", reply_markup=_bot_keyboard()
+            )
+        )
 
 
 def _is_authorized(update: Update) -> bool:
@@ -1402,9 +1437,9 @@ async def poll_loop(
             # while. Runs on a shorter interval whenever some open position
             # (vault or perps) has no resting buy orders left at all and its
             # exposure is above 100%, for closer monitoring once a ladder has
-            # run dry while over-extended. One combined, chart-less summary
-            # of both the vault and perps - /vault and /perps are there for
-            # the full tables and charts.
+            # run dry while over-extended. One combined summary of both the
+            # vault and perps, chart-less when both are tracked - /vault and
+            # /perps are there for the full tables and charts.
             # A side whose tracking is disabled in /config is left out
             # entirely - neither its section nor its PnL glance, nor can it
             # trigger the fast interval.
@@ -1444,7 +1479,32 @@ async def poll_loop(
                     text = f"{glance}\n{header}\n{summary}"
                 else:
                     text = f"{header}\n<i>Vault and perps tracking are both disabled.</i>"
-                await notifier.send(text, reply_markup=_bot_keyboard())
+
+                async def send_text(t: str) -> None:
+                    await notifier.send(t, reply_markup=_bot_keyboard())
+
+                async def send_photo(photo: bytes, caption: str) -> None:
+                    await notifier.send_photo(
+                        photo, caption=caption, reply_markup=_bot_keyboard(), caption_above=True
+                    )
+
+                # With exactly one side tracked, the heartbeat is about a
+                # single position again, so it gets that side's chart (text
+                # as caption, same as /vault or /perps). With both tracked it
+                # stays chart-less - one photo can't cover two positions.
+                # Telegram caps captions at 1024 chars; fall back to text.
+                if len(text) > 1024 or vault_active == perps_active:
+                    await send_text(text)
+                elif vault_active:
+                    await _send_status(
+                        client, text, positions, orders, state.order_numbers,
+                        send_text, send_photo,
+                    )
+                else:
+                    await _send_account_status(
+                        client, text, account_positions, account_orders,
+                        state.account_order_numbers, send_text, send_photo,
+                    )
 
         except Exception as exc:
             log.error("Poll error: %s", exc)
