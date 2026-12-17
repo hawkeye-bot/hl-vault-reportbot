@@ -3,7 +3,7 @@ import logging
 import time
 from datetime import datetime
 
-from telegram import Bot
+from telegram import Bot, ReplyKeyboardMarkup
 
 from src.config import settings
 
@@ -26,30 +26,45 @@ def _in_quiet_hours(now: datetime | None = None) -> bool:
 
 
 class TelegramNotifier:
-    def __init__(self, token: str, chat_id: str):
+    """Sends the automatic reports to settings.effective_report_chat_id -
+    read on every send, so a /config change of the report chat applies to
+    the very next message."""
+
+    def __init__(self, token: str):
         self.bot = Bot(token=token)
-        self.chat_id = chat_id
         self.last_sent_at: float = time.monotonic()
 
-    async def send(self, message: str, reply_markup=None, force: bool = False) -> None:
+    @property
+    def chat_id(self) -> str:
+        return settings.effective_report_chat_id
+
+    def _markup(self, reply_markup):
+        # Channels only support inline keyboards, so the persistent reply
+        # keyboard is dropped when reports go to a separate (channel) chat.
+        if isinstance(reply_markup, ReplyKeyboardMarkup) and settings.reports_separate:
+            return None
+        return reply_markup
+
+    async def send(self, message: str, reply_markup=None, force: bool = False) -> bool:
         """Send a message, unless it's quiet hours (23:00-06:00) and this isn't
-        a forced (critical) message."""
+        a forced (critical) message. Returns whether it was sent."""
         if not force and _in_quiet_hours():
-            return
+            return False
         try:
             await asyncio.wait_for(
                 self.bot.send_message(
                     chat_id=self.chat_id,
                     text=message,
                     parse_mode="HTML",
-                    reply_markup=reply_markup,
+                    reply_markup=self._markup(reply_markup),
                 ),
                 timeout=SEND_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
             log.warning("Telegram send timed out after %ss, skipping", SEND_TIMEOUT_SECONDS)
-            return
+            return False
         self.last_sent_at = time.monotonic()
+        return True
 
     async def send_photo(
         self,
@@ -58,12 +73,13 @@ class TelegramNotifier:
         reply_markup=None,
         force: bool = False,
         caption_above: bool = False,
-    ) -> None:
+    ) -> bool:
         """Send a photo, optionally with a caption, subject to the same
         quiet-hours and timeout handling as send(). `caption_above` puts the
-        caption above the photo instead of Telegram's default of below."""
+        caption above the photo instead of Telegram's default of below.
+        Returns whether it was sent."""
         if not force and _in_quiet_hours():
-            return
+            return False
         try:
             await asyncio.wait_for(
                 self.bot.send_photo(
@@ -71,12 +87,13 @@ class TelegramNotifier:
                     photo=photo,
                     caption=caption,
                     parse_mode="HTML",
-                    reply_markup=reply_markup,
+                    reply_markup=self._markup(reply_markup),
                     show_caption_above_media=caption_above,
                 ),
                 timeout=SEND_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
             log.warning("Telegram photo send timed out after %ss, skipping", SEND_TIMEOUT_SECONDS)
-            return
+            return False
         self.last_sent_at = time.monotonic()
+        return True

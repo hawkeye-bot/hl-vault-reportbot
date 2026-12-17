@@ -35,6 +35,18 @@ class Settings:
     quiet_hours_end: int
     vault_tracking_enabled: bool
     perps_tracking_enabled: bool
+    # Where the automatic reports (fills, warnings, heartbeats, startup
+    # notice) go, e.g. a channel. Empty means TELEGRAM_CHAT_ID. Commands and
+    # /config always stay in TELEGRAM_CHAT_ID.
+    report_chat_id: str
+
+    @property
+    def effective_report_chat_id(self) -> str:
+        return self.report_chat_id or TELEGRAM_CHAT_ID
+
+    @property
+    def reports_separate(self) -> bool:
+        return self.effective_report_chat_id != TELEGRAM_CHAT_ID
 
 
 settings = Settings(
@@ -46,4 +58,5 @@ settings = Settings(
     quiet_hours_end=int(os.getenv("QUIET_HOURS_END", "6")),
     vault_tracking_enabled=_env_bool("VAULT_TRACKING_ENABLED", True),
     perps_tracking_enabled=_env_bool("PERPS_TRACKING_ENABLED", True),
+    report_chat_id=os.getenv("TELEGRAM_REPORT_CHAT_ID", "").strip(),
 )

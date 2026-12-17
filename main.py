@@ -78,7 +78,8 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
         )
         if enabled
     ]
-    rows = ([status_row] if status_row else []) + [["/account", "/config"]]
+    account_row = ["/account"] + (["/post_account"] if settings.reports_separate else [])
+    rows = ([status_row] if status_row else []) + [account_row, ["/config"]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 FIRST_ENTRY_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
@@ -640,8 +641,11 @@ def _update_hype_avg_buy_price(client: HyperliquidClient, state: VaultState, pai
     state.hype_spot_synced_until_ms = int(time.time() * 1000)
 
 
-async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Account-wide summary (spot + perp + every vault this address is in),
+async def _account_message(
+    client: HyperliquidClient, state: VaultState
+) -> tuple[str, bytes | None]:
+    """The /account message: its text and the HYPE/USDC chart (None if it
+    failed to render). Account-wide summary (spot + perp + every vault this address is in),
     not scoped to the one vault the rest of this bot watches: account
     equity (plus its EUR equivalent), HYPE staked (its equity, current
     price, and this depositor's average spot buy price) and BTC's current
@@ -652,8 +656,6 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
     convention /vault and the heartbeat use (unlike a buy fill's chart,
     this isn't the point of the message, just context).
     """
-    client: HyperliquidClient = context.bot_data["client"]
-    state: VaultState = context.bot_data["state"]
     portfolio = client.get_portfolio()
     staked_hype = float(client.get_staking_summary().get("delegated", 0) or 0)
     mid_prices = client.get_mid_prices()
@@ -692,6 +694,11 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
     )
     text = f"<b>Account</b>\n{summary}"
     chart = await _render_spot_chart(client, "HYPE")
+    return text, chart
+
+
+async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text, chart = await _account_message(context.bot_data["client"], context.bot_data["state"])
     if chart:
         await _reply_with_retry(
             lambda: update.message.reply_photo(
@@ -708,6 +715,36 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
                 text, parse_mode="HTML", reply_markup=_bot_keyboard()
             )
         )
+
+
+async def handle_post_account_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """/post_account: posts the /account message to the report chat
+    (settings.report_chat_id, e.g. a channel) instead of replying here, then
+    confirms in this chat. Forced past quiet hours, since it was asked for."""
+    if not settings.reports_separate:
+        await update.message.reply_text(
+            "No separate report channel is set (see /config) - use /account.",
+            reply_markup=_bot_keyboard(),
+        )
+        return
+    notifier: TelegramNotifier = context.bot_data["notifier"]
+    try:
+        text, chart = await _account_message(context.bot_data["client"], context.bot_data["state"])
+        if chart:
+            sent = await notifier.send_photo(chart, caption=text, force=True, caption_above=True)
+        else:
+            sent = await notifier.send(text, force=True)
+        reply = "Account posted to the report channel." if sent else (
+            "Posting to the report channel timed out - it may or may not have arrived."
+        )
+    except Exception as exc:
+        log.error("Posting account to report chat failed: %s", exc)
+        reply = f"Posting to the report channel failed: {exc}"
+    await _reply_with_retry(
+        lambda: update.message.reply_text(reply, reply_markup=_bot_keyboard())
+    )
 
 
 def _is_authorized(update: Update) -> bool:
@@ -729,6 +766,8 @@ def _config_menu_markup() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("Update vault address", callback_data="config:vault")],
             [InlineKeyboardButton("Show user address", callback_data="config:show_user")],
             [InlineKeyboardButton("Update user address", callback_data="config:user")],
+            [InlineKeyboardButton("Show report channel", callback_data="config:show_report")],
+            [InlineKeyboardButton("Update report channel", callback_data="config:report")],
             [InlineKeyboardButton("Show heartbeat interval", callback_data="config:show_heartbeat")],
             [InlineKeyboardButton("Update heartbeat interval", callback_data="config:heartbeat")],
             [
@@ -818,6 +857,28 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
         label = "vault" if action == "vault" else "user"
         await query.edit_message_text(
             f"Send the new {label} address (0x...).",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
+            ),
+        )
+    elif action == "show_report":
+        current = (
+            f"<code>{settings.report_chat_id}</code>"
+            if settings.reports_separate
+            else "this chat (no separate channel)"
+        )
+        await query.edit_message_text(
+            f"Reports are posted to: {current}",
+            parse_mode="HTML",
+            reply_markup=_config_menu_markup(),
+        )
+    elif action == "report":
+        state.pending_config_update = action
+        await query.edit_message_text(
+            "Send the report channel's chat ID (-100...) or @username. The bot must be an "
+            "admin there with permission to post - a test message is posted to check.\n"
+            "Send <code>off</code> to post reports in this chat again.",
+            parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
             ),
@@ -925,6 +986,32 @@ async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pending_config_update = None
         await update.message.reply_text(
             f"{key} updated - tracking switches over now.", reply_markup=_bot_keyboard()
+        )
+        return
+
+    if pending == "report":
+        if text.lower() in ("off", "none", "-"):
+            chat_id = ""
+        else:
+            # Resolve (an @username to its numeric id) and post a test
+            # message before saving, so a wrong id or missing admin rights
+            # shows up here rather than as silently lost reports.
+            try:
+                chat = await context.bot.get_chat(text)
+                await context.bot.send_message(
+                    chat_id=chat.id, text="✅ Vault bot reports will be posted here."
+                )
+            except Exception as exc:
+                await update.message.reply_text(
+                    f"Couldn't post to that chat ({exc}). Check the ID and that the bot is an "
+                    "admin with permission to post, then send it again, or tap Cancel above."
+                )
+                return
+            chat_id = "" if str(chat.id) == TELEGRAM_CHAT_ID else str(chat.id)
+        _update_setting(context, "report_chat_id", "TELEGRAM_REPORT_CHAT_ID", chat_id, chat_id)
+        state.pending_config_update = None
+        await update.message.reply_text(
+            f"Reports now go to {chat_id or 'this chat'}.", reply_markup=_bot_keyboard()
         )
         return
 
@@ -1526,7 +1613,9 @@ async def poll_loop(
 
 async def run() -> None:
     client = HyperliquidClient(settings.vault_address, settings.user_address)
-    notifier = TelegramNotifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+    # Automatic reports go to the report chat (a channel, if configured);
+    # commands below stay scoped to TELEGRAM_CHAT_ID.
+    notifier = TelegramNotifier(TELEGRAM_BOT_TOKEN)
     state = VaultState()
     # Set by the /config "Restart bot" button to end poll_loop's while loop
     # and fall through to shutdown below, after which main() exits non-zero
@@ -1541,6 +1630,7 @@ async def run() -> None:
     application = Application.builder().bot(notifier.bot).build()
     application.bot_data["client"] = client
     application.bot_data["state"] = state
+    application.bot_data["notifier"] = notifier
     application.bot_data["shutdown_event"] = shutdown_event
     application.bot_data["wake_event"] = wake_event
     application.add_handler(
@@ -1558,6 +1648,13 @@ async def run() -> None:
     application.add_handler(
         CommandHandler(
             "account", handle_account_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "post_account",
+            handle_post_account_command,
+            filters=filters.Chat(int(TELEGRAM_CHAT_ID)),
         )
     )
     application.add_handler(
