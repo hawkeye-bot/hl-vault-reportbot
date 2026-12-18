@@ -806,7 +806,8 @@ def summary_rows(
     all the account's own capital) - same conventions as
     format_position_status/format_account_position_status.
 
-    Per open position: PnL, exposure, current price, average entry price,
+    Per open position: PnL, exposure, funding since open, current price,
+    average entry price,
     the take-profit sell price, the next DCA buy price, and how many DCA buy
     rungs are left. Flat: just "Flat", plus the resting re-entry order if any.
     """
@@ -843,6 +844,12 @@ def summary_rows(
             rows.append(("PnL", f"{sign}${abs(pnl):,.2f}"))
             exposure_pct = f" ({notional / exposure_base * 100:.1f}%)" if exposure_base else ""
             rows.append(("Exposure", f"${notional * fraction:,.0f}{exposure_pct}"))
+            # Same figure as /vault's and /perps' Funding row: cumulative
+            # since the position opened, negated so positive = received.
+            funding = -float((pos.get("cumFunding") or {}).get("sinceOpen", 0) or 0) * fraction
+            funding_sign = "+" if funding >= 0 else "-"
+            funding_pct = f" ({funding / equity * 100:+.2f}%)" if equity else ""
+            rows.append(("Funding", f"{funding_sign}${abs(funding):,.2f}{funding_pct}"))
         rows.append(("Price", f"${_format_price(current_price)}"))
         entry_price = float(pos.get("entryPx", 0) or 0)
         if entry_price:
