@@ -733,9 +733,11 @@ async def handle_post_account_command(
     try:
         text, chart = await _account_message(context.bot_data["client"], context.bot_data["state"])
         if chart:
-            sent = await notifier.send_photo(chart, caption=text, force=True, caption_above=True)
+            sent = await notifier.send_photo(
+                chart, caption=text, force=True, caption_above=True, to="report"
+            )
         else:
-            sent = await notifier.send(text, force=True)
+            sent = await notifier.send(text, force=True, to="report")
         reply = "Account posted to the report channel." if sent else (
             "Posting to the report channel timed out - it may or may not have arrived."
         )
@@ -1114,6 +1116,7 @@ async def _seed_vault(
         f"{format_position_status(startup_positions, startup_vault_value, startup_equity, _sell_price_by_coin(startup_open_orders), _pending_entry_coin(startup_positions, startup_open_orders))}\n\n"
         f"<b>Open orders</b>\n{startup_orders}",
         reply_markup=_bot_keyboard(),
+        to="private",
     )
 
 
@@ -1176,6 +1179,7 @@ async def _seed_perps(
         f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
         f"<b>Open orders</b>\n{startup_account_orders}",
         reply_markup=_bot_keyboard(),
+        to="private",
     )
 
 
@@ -1242,6 +1246,7 @@ async def poll_loop(
             "<b>Monitor started</b>\n<i>Vault and perps tracking are both disabled - "
             "enable either via /config.</i>",
             reply_markup=_bot_keyboard(),
+            to="private",
         )
     _sd_notify("READY=1")
 
