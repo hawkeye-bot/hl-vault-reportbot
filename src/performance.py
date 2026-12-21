@@ -296,6 +296,7 @@ class MonthRow:
     trades: int | None
     win_rate: float | None
     weeks: list["MonthRow"] = field(default_factory=list)
+    hype_bought: float | None = None  # HYPE received from spot buys, Perps only
 
 
 def _month_starts(a: int, b: int) -> list[datetime]:
@@ -316,19 +317,52 @@ def _span(a: int, b: int) -> str:
     return f"{da.day}-{db.day} {db:%b}" if (da.month, da.day) != (db.month, db.day) else f"{db.day} {db:%b}"
 
 
+def _in_period(t: int, a: int, b: int, end: int) -> bool:
+    """t in [a, b) - the period ending now also takes an event at exactly now."""
+    return a <= t < b or (b == end and t >= a)
+
+
+def hype_bought(fills: list[dict], pair_name: str) -> list[tuple[int, float]]:
+    """(time, HYPE received) per HYPE spot buy fill: its size minus the fee,
+    which a spot buy pays in HYPE."""
+    out = []
+    for f in fills:
+        if f.get("coin") == pair_name and f.get("side") == "B":
+            fee = float(f.get("fee", 0) or 0) if f.get("feeToken") == "HYPE" else 0.0
+            out.append((f["time"], float(f["sz"]) - fee))
+    return out
+
+
 def _row(
-    idx: Index, risk: Index, trades: list[Trade] | None, label: str, span: str, a: int, b: int
+    idx: Index,
+    risk: Index,
+    trades: list[Trade] | None,
+    label: str,
+    span: str,
+    a: int,
+    b: int,
+    hype: list[tuple[int, float]] | None = None,
 ) -> MonthRow:
     n = wins = None
     if trades is not None:
         # The period ending now also takes a trade closed at exactly now.
-        in_period = [tr for tr in trades if a <= tr.close_t < b or (b == idx.end and tr.close_t >= a)]
+        in_period = [tr for tr in trades if _in_period(tr.close_t, a, b, idx.end)]
         n = len(in_period)
         wins = sum(tr.pnl > 0 for tr in in_period) / n if n else None
-    return MonthRow(label, span, period_return(idx, a, b), max_drawdown(risk, a, b), n, wins)
+    bought = sum(x for t, x in hype if _in_period(t, a, b, idx.end)) if hype is not None else None
+    return MonthRow(
+        label, span, period_return(idx, a, b), max_drawdown(risk, a, b), n, wins, hype_bought=bought
+    )
 
 
-def _weeks(idx: Index, risk: Index, trades: list[Trade] | None, a: int, b: int) -> list[MonthRow]:
+def _weeks(
+    idx: Index,
+    risk: Index,
+    trades: list[Trade] | None,
+    a: int,
+    b: int,
+    hype: list[tuple[int, float]] | None = None,
+) -> list[MonthRow]:
     """Monday-to-Sunday weeks within [a, b) (one month, already clipped to
     the report's range), each cut at the month's edges so a month's weeks
     cover exactly that month."""
@@ -340,12 +374,19 @@ def _weeks(idx: Index, risk: Index, trades: list[Trade] | None, a: int, b: int) 
         wa = max(int(monday.timestamp() * 1000), a)
         wb = min(int(nxt.timestamp() * 1000), b)
         if wb > wa:
-            rows.append(_row(idx, risk, trades, f"Week {monday.isocalendar()[1]}", _span(wa, wb), wa, wb))
+            rows.append(
+                _row(idx, risk, trades, f"Week {monday.isocalendar()[1]}", _span(wa, wb), wa, wb, hype)
+            )
         monday = nxt
     return rows
 
 
-def monthly(idx: Index, trades: list[Trade] | None, risk: Index | None = None) -> list[MonthRow]:
+def monthly(
+    idx: Index,
+    trades: list[Trade] | None,
+    risk: Index | None = None,
+    hype: list[tuple[int, float]] | None = None,
+) -> list[MonthRow]:
     """Per calendar month, each with its weeks: return from `idx`, max
     drawdown from `risk` (defaults to `idx`)."""
     risk = risk or idx
@@ -354,8 +395,8 @@ def monthly(idx: Index, trades: list[Trade] | None, risk: Index | None = None) -
         nxt = datetime(m.year + (m.month == 12), m.month % 12 + 1, 1)
         ms, me = int(m.timestamp() * 1000), int(nxt.timestamp() * 1000)
         a, b = max(ms, idx.start), min(me, idx.end)
-        row = _row(idx, risk, trades, f"{m:%b %Y}", _span(a, b) if a > ms or b < me else "", a, b)
-        row.weeks = _weeks(idx, risk, trades, a, b)
+        row = _row(idx, risk, trades, f"{m:%b %Y}", _span(a, b) if a > ms or b < me else "", a, b, hype)
+        row.weeks = _weeks(idx, risk, trades, a, b, hype)
         rows.append(row)
     return rows
 
@@ -373,18 +414,24 @@ class Report:
     months: list[MonthRow]
     trades: int | None
     win_rate: float | None
+    hype_bought: float | None = None  # since start, Perps only
 
 
 DAY_MS = 86_400_000
 
 
 def summarize(
-    title: str, idx: Index, trades: list[Trade] | None, risk: Index | None = None
+    title: str,
+    idx: Index,
+    trades: list[Trade] | None,
+    risk: Index | None = None,
+    hype: list[tuple[int, float]] | None = None,
 ) -> Report:
     """`idx` drives the returns; `risk` (default `idx`) the drawdowns. For
     Perps they differ: returns count closed trades only, but drawdown has to
     show the risk actually taken, so it's measured on the whole account's
-    equity including open positions."""
+    equity including open positions. `hype` (HYPE buys, see hype_bought)
+    adds a HYPE-bought figure per period."""
     risk = risk or idx
     end = idx.end
     n = wins = None
@@ -401,7 +448,8 @@ def summarize(
         last_30d=period_return(idx, end - 30 * DAY_MS, end),
         since_start=period_return(idx, idx.start, end),
         drawdown=max_drawdown(risk, idx.start, end),
-        months=monthly(idx, trades, risk),
+        months=monthly(idx, trades, risk, hype),
         trades=n,
         win_rate=wins,
+        hype_bought=sum(x for t, x in hype if t >= idx.start) if hype is not None else None,
     )

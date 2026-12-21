@@ -868,7 +868,9 @@ def _performance_reports(client: HyperliquidClient) -> list[performance.Report]:
             ),
             start,
         )
-        reports.append(performance.summarize("Perps", index, trades, risk))
+        pair_name = client.get_spot_pair_name("HYPE")
+        hype = performance.hype_bought(fills, pair_name) if pair_name else None
+        reports.append(performance.summarize("Perps", index, trades, risk, hype))
     if settings.vault_tracking_enabled:
         details = client.get_vault_details()
         points = performance.with_equity(

@@ -113,8 +113,17 @@ def _table(figs: list, report: Report) -> None:
     then a "Since start" row. Starts below the chart on the first page and
     continues on extra pages (appended to `figs`) when it runs long."""
     show_trades = report.trades is not None
-    headers = ["Period", "Return", "Max drawdown"] + (["Closed trades", "Win rate"] if show_trades else [])
-    cols = [0.07, 0.48, 0.63, 0.79, 0.93] if show_trades else [0.07, 0.6, 0.8]
+    show_hype = report.hype_bought is not None
+    headers = (
+        ["Period", "Return", "Max drawdown"]
+        + (["Closed trades", "Win rate"] if show_trades else [])
+        + (["HYPE bought"] if show_hype else [])
+    )
+    cols = {
+        (True, True): [0.07, 0.43, 0.56, 0.69, 0.80, 0.93],
+        (True, False): [0.07, 0.48, 0.63, 0.79, 0.93],
+        (False, False): [0.07, 0.6, 0.8],
+    }[(show_trades, show_hype)]
 
     def header(fig, y: float) -> float:
         for i, h in enumerate(headers):
@@ -143,6 +152,9 @@ def _table(figs: list, report: Report) -> None:
             fig.text(cols[3], y, str(r.trades), fontsize=size, color=INK, ha="right", weight=weight)
             fig.text(cols[4], y, f"{r.win_rate * 100:.0f}%" if r.win_rate is not None else "–",
                      fontsize=size, color=INK, ha="right", weight=weight)
+        if show_hype:
+            fig.text(cols[-1], y, f"{r.hype_bought:,.2f}" if r.hype_bought else "–",
+                     fontsize=size, color=INK, ha="right", weight=weight)
 
     for month in reversed(report.months):
         fig, y = next_row()
@@ -163,7 +175,10 @@ def _table(figs: list, report: Report) -> None:
     fig, y = next_row()
     fig.add_artist(plt.Line2D([0.07, 0.93], [y + ROW_H - 0.008] * 2, color=GRID, linewidth=0.8, transform=fig.transFigure))
     fig.text(cols[0] + 0.005, y, "Since start", fontsize=9.5, color=INK, weight="bold")
-    since = MonthRow("Since start", "", report.since_start, report.drawdown, report.trades, report.win_rate)
+    since = MonthRow(
+        "Since start", "", report.since_start, report.drawdown, report.trades, report.win_rate,
+        hype_bought=report.hype_bought,
+    )
     values(fig, y, since, 9.5, "bold")
 
 
