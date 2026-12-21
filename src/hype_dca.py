@@ -126,8 +126,16 @@ class Status:
             (self.price < self.avg, "HYPE below its 24h average"),
             (self.perps.ok, "Perps " + ("flat" if self.perps.flat else self.perps.blocked or "within limits")),
             (not self.bought_today, "No HYPE bought yet today"),
-            (self.buy >= self.min_order, f"At least ${self.min_order:,.0f} to take out"),
+            (self.buy >= self.min_order, self._take_out_label()),
         ]
+
+    def _take_out_label(self) -> str:
+        """Today's buy (the ladder level, or less when the profit split caps
+        it), with the minimum order named when it falls short of that."""
+        amount = f"${self.buy:,.0f}" if self.buy == int(self.buy) else f"${self.buy:,.2f}"
+        if self.buy < self.min_order:
+            return f"{amount} available to take out (min ${self.min_order:,.0f})"
+        return f"{amount} available to take out" + ("" if self.buy == self.tier else " (capped)")
 
     @property
     def ready(self) -> bool:

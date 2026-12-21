@@ -594,12 +594,15 @@ def format_hype_buy_alert(status, keep_share: float) -> str:
     today's buy - the ladder amount, capped at what the profit split allows
     (`status.available`), never more than the ladder - then whether now is a
     good moment and which conditions hold, then the detail: the ladder, the
-    timing context, and how `available` was worked out from the profit made
-    since the last HYPE buy."""
+    timing context and the profit made since the last HYPE buy, less any
+    open loss. The split
+    figures themselves aren't shown (asked for: not relevant); only the
+    "(capped)" title mark reveals when they limit the buy. `keep_share` is
+    unused since then."""
     s = status
-    spend = 1 - keep_share
     since = datetime.fromtimestamp(s.last_buy_ms / 1000)
     lo, hi = s.band
+    net = s.profit + s.open_loss
     rows = [
         ("Price", f"${_format_price(s.price, 'HYPE')}"),
         ("Ladder", f"${lo:,.0f}-{hi:,.0f}: ${s.tier:,.0f}/day" if s.tier else f"none at ${s.max_price:,.0f}+"),
@@ -607,13 +610,11 @@ def format_hype_buy_alert(status, keep_share: float) -> str:
         ("24h range", f"${_format_price(s.low, 'HYPE')}-{_format_price(s.high, 'HYPE')}"),
         ("Perps", s.perps.reason),
         ("Last buy", f"{since.day} {since:%b %H:%M}"),
-        ("Profit since", f"{'-' if s.profit < 0 else ''}${abs(s.profit):,.2f}"),
+        # Realized since the last HYPE buy, minus any loss still open (an
+        # open profit isn't counted until taken) - the base the buy is split
+        # from (hype_dca.available).
+        ("Profit since", f"{'-' if net < 0 else ''}${abs(net):,.2f}"),
     ]
-    if s.open_loss:
-        rows.append(("Open loss", f"-${abs(s.open_loss):,.2f}"))
-    net = s.profit + s.open_loss
-    rows.append((f"Wallet {keep_share * 100:.0f}%", f"${max(keep_share * net, 0):,.2f}"))
-    rows.append((f"HYPE {spend * 100:.0f}%", f"${s.available:,.2f}"))
     # One title combining the day's buy (the ladder amount, capped at what
     # the profit split allows - never more than the ladder) with whether to
     # act on it now, so the message can't say two conflicting things.
