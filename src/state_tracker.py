@@ -38,6 +38,9 @@ class VaultState:
     hype_spot_position: float = 0.0
     hype_spot_cost_basis: float = 0.0
     hype_spot_synced_until_ms: int = 0
+    # Fill-history cursor for announcing HYPE spot buys (main.py's
+    # _announce_hype_buys); set to "now" at startup so old buys aren't replayed.
+    last_hype_buy_check_ms: int = 0
     # Set by /config's "update vault/user address" button to "vault" or
     # "user" while awaiting the next plain-text message as the new address
     # (see main.py's handle_config_reply); None the rest of the time. Also
@@ -95,8 +98,45 @@ def _pair(coin: str) -> str:
     return f"{coin}USDC"
 
 
-def _format_price(price: float) -> str:
-    """Show a market price at full precision, without rounding away small-token decimals."""
+# Hyperliquid perp prices allow at most 5 significant figures and at most
+# 6 - szDecimals decimal places.
+_PERP_MAX_DECIMALS = 6
+_MAX_SIG_FIGS = 5
+
+# coin -> number of decimals its price is quoted in on the exchange, set by
+# main.py (set_price_decimals) from the exchange's meta. The one piece of
+# module state here: it's reference data, read by _format_price so every
+# format_* function doesn't need a decimals map threaded through it.
+_price_decimals: dict[str, int] = {}
+
+
+def price_decimals(sz_decimals: int, ref_price: float) -> int:
+    """Decimal places a perp coin's price is quoted in, from its szDecimals
+    and a current price: the tighter of the 5-significant-figure limit at
+    that price and the 6 - szDecimals cap. Fixed per coin from one reference
+    price (rather than recomputed per value), so every price of a coin in a
+    table has the same number of decimals - e.g. ONDO at ~$0.18 is 5.
+    """
+    cap = max(_PERP_MAX_DECIMALS - sz_decimals, 0)
+    if ref_price <= 0:
+        return cap
+    int_digits = math.floor(math.log10(ref_price)) + 1
+    return max(0, min(cap, _MAX_SIG_FIGS - int_digits))
+
+
+def set_price_decimals(decimals_by_coin: dict[str, int]) -> None:
+    _price_decimals.clear()
+    _price_decimals.update(decimals_by_coin)
+
+
+def _format_price(price: float, coin: str | None = None) -> str:
+    """Show a market price at the coin's exchange precision (trailing zeros
+    kept, so 0.1836 shows as 0.18360 next to 0.18401). Without a known coin,
+    full precision without rounding away small-token decimals.
+    """
+    decimals = _price_decimals.get(coin) if coin else None
+    if decimals is not None:
+        return f"{price:,.{decimals}f}"
     if price == 0:
         return "0"
     if abs(price) >= 1:
@@ -463,9 +503,9 @@ def format_fill(
         rows.append(("Equity", f"${equity:,.2f}"))
 
     rows.append(("Symbol", f"{_pair(coin)} {action}"))
-    rows.append(("Price", f"${_format_price(vwap)}"))
+    rows.append(("Price", f"${_format_price(vwap, coin)}"))
     if entry_price:
-        rows.append(("Entry price", f"${_format_price(entry_price)}"))
+        rows.append(("Entry price", f"${_format_price(entry_price, coin)}"))
 
     if is_buy:
         if first_entry_price:
@@ -485,6 +525,57 @@ def format_fill(
     if source:
         header = f"{source} — {header}"
     return f"<b>{header}</b>\n{table}"
+
+
+def _hype_fee(fills: list[dict], token: str) -> float:
+    return sum(float(f.get("fee", 0) or 0) for f in fills if f.get("feeToken") == token)
+
+
+def hype_buy_usdc_spent(fills: list[dict]) -> float:
+    """USDC paid for one HYPE buy order's fills: the order's cost, plus its
+    fee if that was charged in USDC (a spot buy's fee normally comes out of
+    the HYPE received instead, see format_hype_buy)."""
+    cost = sum(float(f.get("px", 0) or 0) * float(f.get("sz", 0) or 0) for f in fills)
+    return cost + _hype_fee(fills, "USDC")
+
+
+def _format_token_amount(amount: float) -> str:
+    """Up to 8 decimals (a fee can be a few hundred-thousandths), trailing
+    zeros dropped but at least 2 kept."""
+    whole, _, frac = f"{amount:,.8f}".partition(".")
+    frac = frac.rstrip("0").ljust(2, "0")
+    return f"{whole}.{frac}"
+
+
+def format_hype_buy(fills: list[dict], usdc_after: float | None = None) -> str:
+    """Announcement for a HYPE spot buy on USER_ADDRESS (one order's fills).
+    USDC is periodically swapped into HYPE to be staked, which takes it out
+    of the equity figures the other messages show - this says so explicitly,
+    so the drop isn't read as a trading loss. `usdc_after` is the spot USDC
+    balance right after this order; "before" is that plus what it cost.
+
+    "Bought" is the order size; a spot buy's fee is taken out of the HYPE
+    received, so "Received" (bought minus the HYPE fee) is what actually
+    lands in the wallet. Price is per HYPE ordered, before fees.
+    """
+    total_sz = sum(float(f.get("sz", 0) or 0) for f in fills)
+    cost = sum(float(f.get("px", 0) or 0) * float(f.get("sz", 0) or 0) for f in fills)
+    vwap = cost / total_sz if total_sz else 0
+    hype_fee = _hype_fee(fills, "HYPE")
+    spent = hype_buy_usdc_spent(fills)
+    rows = [("Bought", f"{_format_token_amount(total_sz)} HYPE")]
+    if hype_fee:
+        rows.append(("Fee", f"{_format_token_amount(hype_fee)} HYPE"))
+        rows.append(("Received", f"{_format_token_amount(total_sz - hype_fee)} HYPE"))
+    rows.append(("Price", f"${_format_price(vwap, 'HYPE')}"))
+    rows.append(("USDC spent", f"${spent:,.2f}"))
+    if usdc_after is not None:
+        rows.append(("USDC before", f"${usdc_after + spent:,.2f}"))
+        rows.append(("USDC after", f"${usdc_after:,.2f}"))
+    return (
+        "<b>HYPE bought for staking</b>\n"
+        f"{format_table(rows)}"
+    )
 
 
 def format_unstuck_episode(episode: list[list[dict]]) -> str:
@@ -508,7 +599,7 @@ def format_unstuck_episode(episode: list[list[dict]]) -> str:
         when = datetime.fromtimestamp(first.get("time", 0) / 1000, tz=timezone.utc).strftime(
             "%H:%M"
         )
-        rows.append([when, side, f"${_format_price(vwap)}", _format_price(total_sz), pnl_str])
+        rows.append([when, side, f"${_format_price(vwap, first.get('coin'))}", _format_price(total_sz), pnl_str])
     return format_grid(["Time", "Side", "Price", "Size", "PnL"], rows)
 
 
@@ -566,11 +657,11 @@ def format_account_summary(
     if staked_value is not None:
         staking_rows.append(("Staked equity", f"${staked_value:,.2f}"))
     if hype_price is not None:
-        staking_rows.append(("HYPE price", f"${_format_price(hype_price)}"))
+        staking_rows.append(("HYPE price", f"${_format_price(hype_price, 'HYPE')}"))
     if hype_avg_buy_price is not None:
-        staking_rows.append(("HYPE avg buy", f"${_format_price(hype_avg_buy_price)}"))
+        staking_rows.append(("HYPE avg buy", f"${_format_price(hype_avg_buy_price, 'HYPE')}"))
     if btc_price is not None:
-        staking_rows.append(("BTC price", f"${_format_price(btc_price)}"))
+        staking_rows.append(("BTC price", f"${_format_price(btc_price, 'BTC')}"))
 
     vault_rows = []
     if vault_equity is not None:
@@ -699,9 +790,9 @@ def format_position_status(
         rows.append(("Symbol", f"{_pair(coin)} {side}"))
         sell_price = sell_price_by_coin.get(coin)
         if sell_price:
-            rows.append(("Sell price", f"${_format_price(sell_price)}"))
-        rows.append(("Current price", f"${_format_price(current_price)}"))
-        rows.append(("Entry price", f"${_format_price(entry_price)}"))
+            rows.append(("Sell price", f"${_format_price(sell_price, coin)}"))
+        rows.append(("Current price", f"${_format_price(current_price, coin)}"))
+        rows.append(("Entry price", f"${_format_price(entry_price, coin)}"))
 
         tables.append(format_table(rows))
 
@@ -769,9 +860,9 @@ def format_account_position_status(
         rows.append(("Symbol", f"{_pair(coin)} {side}"))
         sell_price = sell_price_by_coin.get(coin)
         if sell_price:
-            rows.append(("Sell price", f"${_format_price(sell_price)}"))
-        rows.append(("Current price", f"${_format_price(current_price)}"))
-        rows.append(("Entry price", f"${_format_price(entry_price)}"))
+            rows.append(("Sell price", f"${_format_price(sell_price, coin)}"))
+        rows.append(("Current price", f"${_format_price(current_price, coin)}"))
+        rows.append(("Entry price", f"${_format_price(entry_price, coin)}"))
 
         tables.append(format_table(rows))
 
@@ -850,17 +941,17 @@ def summary_rows(
             funding_sign = "+" if funding >= 0 else "-"
             funding_pct = f" ({funding / equity * 100:+.2f}%)" if equity else ""
             rows.append(("Funding", f"{funding_sign}${abs(funding):,.2f}{funding_pct}"))
-        rows.append(("Price", f"${_format_price(current_price)}"))
+        rows.append(("Price", f"${_format_price(current_price, coin)}"))
         entry_price = float(pos.get("entryPx", 0) or 0)
         if entry_price:
-            rows.append(("Entry price", f"${_format_price(entry_price)}"))
+            rows.append(("Entry price", f"${_format_price(entry_price, coin)}"))
 
         sells = sells_by_coin.get(coin)
         if sells:
-            rows.append(("Sell price", f"${_format_price(min(sells))}"))
+            rows.append(("Sell price", f"${_format_price(min(sells), coin)}"))
         buys = buys_by_coin.get(coin, [])
         if buys:
-            rows.append(("Next buy", f"${_format_price(max(buys))}"))
+            rows.append(("Next buy", f"${_format_price(max(buys), coin)}"))
             rows.append(("DCAs left", str(len(buys))))
         else:
             rows.append(("DCAs left", "0"))
@@ -869,7 +960,7 @@ def summary_rows(
         rows.append(("Position", "Flat"))
         for coin, buys in buys_by_coin.items():
             if coin not in open_coins:
-                rows.append(("Re-entry", f"{coin} @ ${_format_price(max(buys))}"))
+                rows.append(("Re-entry", f"{coin} @ ${_format_price(max(buys), coin)}"))
                 break
     return rows
 
@@ -1079,7 +1170,7 @@ def format_open_orders(
 
         rows.append(
             [
-                f"${_format_price(price)}",
+                f"${_format_price(price, o.get('coin'))}",
                 value_str,
                 exposure_str,
                 distance,

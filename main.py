@@ -38,6 +38,8 @@ from src.state_tracker import (
     find_sell_coverage_gap,
     format_account_position_status,
     format_fill,
+    format_hype_buy,
+    hype_buy_usdc_spent,
     format_open_orders,
     format_account_summary,
     format_combined_summary,
@@ -53,6 +55,8 @@ from src.state_tracker import (
     is_loss_realizing_sell,
     needs_fresh_numbering,
     position_after_fills,
+    price_decimals,
+    set_price_decimals,
     summary_rows,
     update_cost_basis,
 )
@@ -87,7 +91,20 @@ SELL_COVERAGE_GAP_STREAK_THRESHOLD = 3  # consecutive cycles before warning
 CHART_INTERVAL = "15m"
 CHART_LOOKBACK_MS = 12 * 60 * 60 * 1000  # 12 hours of 15m candles on buy fill charts
 EUR_RATE_TIMEOUT_SECONDS = 10
+HYPE_BUY_SETTLE_MS = 60 * 1000  # wait this long after an order's last fill before announcing it
+PRICE_DECIMALS_REFRESH_SECONDS = 60 * 60  # a coin's tick only shifts when its price crosses a power of 10
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def _refresh_price_decimals(client: HyperliquidClient) -> None:
+    """Update the per-coin price precision prices are displayed in. On
+    failure, keeps the previous map (or the full-precision fallback)."""
+    try:
+        refs = client.get_perp_price_refs()
+    except Exception as exc:
+        log.warning("Could not refresh price decimals: %s", exc)
+        return
+    set_price_decimals({coin: price_decimals(sz, ref) for coin, (sz, ref) in refs.items()})
 
 
 def _sd_notify(message: str) -> None:
@@ -639,6 +656,74 @@ def _update_hype_avg_buy_price(client: HyperliquidClient, state: VaultState, pai
         state.hype_spot_position, state.hype_spot_cost_basis, hype_fills
     )
     state.hype_spot_synced_until_ms = int(time.time() * 1000)
+
+
+async def _announce_hype_buys(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState
+) -> None:
+    """Send a "HYPE bought for staking" message for every new HYPE spot buy
+    order on USER_ADDRESS, so a USDC-to-HYPE swap isn't mistaken for a loss.
+    Independent of the vault/perps tracking toggles (account-level, like
+    /account). Forced past quiet hours like fills, since a held message is
+    dropped rather than queued.
+    """
+    pair_name = client.get_spot_pair_name("HYPE")
+    if not pair_name:
+        return
+    new_fills = client.get_user_fills_since(state.last_hype_buy_check_ms)
+    buys = sorted(
+        (
+            f
+            for f in new_fills
+            if f.get("coin") == pair_name
+            and f.get("side") == "B"
+            and f.get("hash") not in state.seen_fill_hashes
+        ),
+        key=lambda f: f.get("time", 0),
+    )
+    # An order can fill in pieces seconds apart; only announce one once its
+    # latest fill is HYPE_BUY_SETTLE_MS old, so it isn't split across cycles.
+    settled_before = int(time.time() * 1000) - HYPE_BUY_SETTLE_MS
+    pending = []
+    settled = []
+    for group in group_fills_by_order(buys):
+        if max(f.get("time", 0) for f in group) >= settled_before:
+            pending.extend(group)
+        else:
+            settled.append(group)
+    if settled:
+        # The balance now is the one after the latest settled order (fills
+        # still settling aside); walk back from it so each order's "after" is
+        # the next one's "before".
+        try:
+            usdc_after = client.get_user_usdc_balance()
+        except Exception as exc:
+            log.warning("Could not fetch USDC balance for HYPE buy: %s", exc)
+            usdc_after = None
+        if usdc_after is not None:
+            # Buys still settling are newer and already taken off the balance
+            usdc_after += hype_buy_usdc_spent(pending)
+        afters = []
+        for group in reversed(settled):
+            afters.append(usdc_after)
+            if usdc_after is not None:
+                usdc_after += hype_buy_usdc_spent(group)
+        for group, after in zip(settled, reversed(afters)):
+            msg = format_hype_buy(group, after)
+            log.info("HYPE buy: %s", msg)
+            await notifier.send(msg, force=True)
+            for fill in group:
+                state.seen_fill_hashes.add(fill.get("hash"))
+    # Advance the cursor past everything handled, but not past a fill still
+    # waiting to settle; seen_fill_hashes covers the overlap either way.
+    if pending:
+        state.last_hype_buy_check_ms = max(
+            state.last_hype_buy_check_ms, min(f.get("time", 0) for f in pending)
+        )
+    elif new_fills:
+        state.last_hype_buy_check_ms = max(
+            state.last_hype_buy_check_ms, max(f.get("time", 0) for f in new_fills)
+        )
 
 
 async def _account_message(
@@ -1232,6 +1317,9 @@ async def poll_loop(
     wake_event: asyncio.Event,
 ) -> None:
     perp_coin_names = client.get_perp_coin_names()
+    _refresh_price_decimals(client)
+    price_decimals_refreshed_at = time.monotonic()
+    state.last_hype_buy_check_ms = int(time.time() * 1000)
 
     log.info("Starting vault monitor for %s", settings.vault_address)
     try:
@@ -1257,7 +1345,15 @@ async def poll_loop(
             # toggles a side mid-cycle (at one of the awaits below) only
             # takes effect from the next one, so a cycle never sees a side
             # flip halfway through.
+            if time.monotonic() - price_decimals_refreshed_at >= PRICE_DECIMALS_REFRESH_SECONDS:
+                _refresh_price_decimals(client)
+                price_decimals_refreshed_at = time.monotonic()
             await _apply_config_changes(client, notifier, state, perp_coin_names)
+            try:
+                await _announce_hype_buys(client, notifier, state)
+            except Exception as exc:
+                # Its own try, so a failure here doesn't skip the rest of the cycle
+                log.error("HYPE buy check error: %s", exc)
             vault_active = settings.vault_tracking_enabled and not state.vault_needs_seed
             perps_active = settings.perps_tracking_enabled and not state.perps_needs_seed
 

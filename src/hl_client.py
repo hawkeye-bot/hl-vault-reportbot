@@ -15,6 +15,7 @@ class HyperliquidClient:
         self.vault_address = vault_address
         self.user_address = user_address
         self.info = Info(constants.MAINNET_API_URL, skip_ws=True, timeout=REQUEST_TIMEOUT_SECONDS)
+        self._spot_pair_names: dict[str, str] = {}
 
     def get_margin_summary(self) -> dict:
         state = self.info.user_state(self.vault_address)
@@ -73,16 +74,21 @@ class HyperliquidClient:
         already include unrealized perp PnL (undocumented), so that's
         added on top.
         """
-        usdc = next(
-            (b for b in self.get_spot_balances() if b.get("coin") == "USDC"), None
-        )
+        usdc = self.get_user_usdc_balance()
         if usdc is None:
             return None
         unrealized = sum(
             float(ap.get("position", {}).get("unrealizedPnl", 0) or 0)
             for ap in self.get_user_open_positions()
         )
-        return float(usdc.get("total", 0) or 0) + unrealized
+        return usdc + unrealized
+
+    def get_user_usdc_balance(self) -> float | None:
+        """USER_ADDRESS's spot USDC `total` (None if it holds no USDC entry)."""
+        usdc = next(
+            (b for b in self.get_spot_balances() if b.get("coin") == "USDC"), None
+        )
+        return float(usdc.get("total", 0) or 0) if usdc is not None else None
 
     def get_user_open_positions(self) -> list[dict]:
         """Open perp positions on USER_ADDRESS's own account directly, as
@@ -107,6 +113,21 @@ class HyperliquidClient:
         "@107"), since this set only ever contains perp coin names.
         """
         return {a["name"] for a in self.info.meta()["universe"]}
+
+    def get_perp_price_refs(self) -> dict[str, tuple[int, float]]:
+        """Per perp coin: (szDecimals, a reference price - mid, else mark).
+        Together they fix the coin's price tick on Hyperliquid (see
+        state_tracker.price_decimals), so displayed prices can use the
+        exchange's own precision. One `metaAndAssetCtxs` call covers every
+        coin; its universe and ctxs lists are index-aligned.
+        """
+        meta, ctxs = self.info.meta_and_asset_ctxs()
+        refs = {}
+        for asset, ctx in zip(meta["universe"], ctxs):
+            ref = ctx.get("midPx") or ctx.get("markPx")
+            if ref:
+                refs[asset["name"]] = (int(asset["szDecimals"]), float(ref))
+        return refs
 
     def get_candles(self, coin: str, interval: str, lookback_ms: int) -> list[dict]:
         end = int(time.time() * 1000)
@@ -171,8 +192,16 @@ class HyperliquidClient:
         USDC-quoted spot market - candleSnapshot and similar endpoints need
         this, not the token's own symbol, and it's often a raw "@<index>"
         rather than something human-readable. Returns None if the token has
-        no USDC-quoted spot market.
+        no USDC-quoted spot market. Cached, since a pair's name doesn't change.
         """
+        if token_name in self._spot_pair_names:
+            return self._spot_pair_names[token_name]
+        name = self._find_spot_pair_name(token_name)
+        if name:
+            self._spot_pair_names[token_name] = name
+        return name
+
+    def _find_spot_pair_name(self, token_name: str) -> str | None:
         meta, _ = self.info.spot_meta_and_asset_ctxs()
         token_idx = next(
             (t["index"] for t in meta["tokens"] if t["name"] == token_name), None
