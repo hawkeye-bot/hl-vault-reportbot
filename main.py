@@ -24,6 +24,13 @@ from telegram.ext import (
 
 from src import performance
 from src.config import (
+    HYPE_DCA_BASE_AMOUNT,
+    HYPE_DCA_BASE_USDC,
+    HYPE_DCA_FALLBACK_HOUR,
+    HYPE_DCA_MAX_DRAWDOWN,
+    HYPE_DCA_MAX_PRICE,
+    HYPE_DCA_PROFIT_KEEP,
+    HYPE_DCA_STEP,
     LIQUIDATION_WARN_THRESHOLD,
     PERFORMANCE_START_DATE,
     POLL_INTERVAL_SECONDS,
@@ -33,7 +40,8 @@ from src.config import (
 )
 from src.chart import render_candles
 from src.hl_client import HyperliquidClient
-from src.notifier import TelegramNotifier
+from src import hype_dca
+from src.notifier import TelegramNotifier, _in_quiet_hours
 from src.report_pdf import render as render_report_pdf
 from src.state_tracker import (
     VaultState,
@@ -45,6 +53,7 @@ from src.state_tracker import (
     format_account_position_status,
     format_fill,
     format_hype_buy,
+    format_hype_buy_alert,
     hype_buy_usdc_spent,
     format_open_orders,
     format_account_summary,
@@ -88,7 +97,11 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
         )
         if enabled
     ]
-    account_row = ["/account"] + (["/post_account"] if settings.reports_separate else [])
+    account_row = (
+        ["/account"]
+        + (["/post_account"] if settings.reports_separate else [])
+        + (["/hype"] if HYPE_DCA_BASE_USDC else [])
+    )
     report_row = ["/report"] + (["/post_report"] if settings.reports_separate else [])
     rows = ([status_row] if status_row else []) + [account_row, report_row, ["/config"]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
@@ -102,9 +115,12 @@ HYPE_BUY_SETTLE_MS = 60 * 1000  # wait this long after an order's last fill befo
 WEEKLY_REPORT_WEEKDAY = 0  # Monday
 WEEKLY_REPORT_HOUR = 8  # local time
 WEEKLY_REPORT_RETRY_SECONDS = 15 * 60  # after a failed attempt
-# Remembers the ISO week the weekly report last went out, so a restart
-# doesn't send it twice. Gitignored.
+# Small persistent state that must survive a restart (gitignored): the ISO
+# week the weekly report last went out and the day the HYPE buy alert last
+# went out, so neither is sent twice.
 REPORT_STATE_FILE = Path(__file__).parent / "report_state.json"
+HYPE_DCA_CHECK_SECONDS = 5 * 60  # how often the HYPE buy conditions are evaluated
+HYPE_DCA_MIN_ORDER_USD = 10.0  # Hyperliquid's minimum order value
 PRICE_DECIMALS_REFRESH_SECONDS = 60 * 60  # a coin's tick only shifts when its price crosses a power of 10
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
@@ -957,11 +973,19 @@ async def handle_post_report_command(update: Update, context: ContextTypes.DEFAU
     )
 
 
-def _last_weekly_report_week() -> str | None:
+def _bot_state() -> dict:
     try:
-        return json.loads(REPORT_STATE_FILE.read_text()).get("last_weekly_report")
+        return json.loads(REPORT_STATE_FILE.read_text())
     except (OSError, ValueError):
-        return None
+        return {}
+
+
+def _save_bot_state(key: str, value: str) -> None:
+    REPORT_STATE_FILE.write_text(json.dumps({**_bot_state(), key: value}))
+
+
+def _last_weekly_report_week() -> str | None:
+    return _bot_state().get("last_weekly_report")
 
 
 async def _maybe_send_weekly_report(
@@ -986,7 +1010,116 @@ async def _maybe_send_weekly_report(
         if not await notifier.send_document(pdf, filename, caption=caption, force=True):
             raise RuntimeError("the report wasn't delivered to any chat")
         log.info("Weekly performance report sent")
-    REPORT_STATE_FILE.write_text(json.dumps({"last_weekly_report": key}))
+    _save_bot_state("last_weekly_report", key)
+
+
+def _profit_since_last_hype_buy(
+    client: HyperliquidClient, perp_coins: set[str]
+) -> tuple[float, int]:
+    """Realized perps result (closed PnL after fees, plus funding) since the
+    most recent HYPE spot buy, and that buy's time - the profit the next
+    buy is split from. Without a buy in the fetched history, counts from
+    the performance report's start."""
+    start = _performance_start_ms()
+    since = start - 30 * 86_400_000
+    fills = client.get_user_fills_paginated(since)
+    pair_name = client.get_spot_pair_name("HYPE")
+    buys = [f["time"] for f in fills if f.get("coin") == pair_name and f.get("side") == "B"]
+    last_buy = max(buys) if buys else start
+    realized = performance.realized_cash(fills, client.get_user_funding_since(last_buy), perp_coins)
+    return sum(amount for t, amount in realized if t > last_buy), last_buy
+
+
+def _hype_buy_status(client: HyperliquidClient, perp_coins: set[str]) -> hype_dca.Status:
+    """Everything the HYPE buy alert and /hype need, from live data (see
+    src/hype_dca.py)."""
+    now = datetime.now()
+    price = float(client.get_mid_prices()["HYPE"])
+    _, avg, low, high = hype_dca.below_daily_average(
+        price, client.get_candles("HYPE", "1h", 24 * 3_600_000)
+    )
+    positions = client.get_user_open_positions()
+    equity = client.get_user_account_equity()
+    orders = [o for o in client.get_user_open_orders() if o.get("coin") in perp_coins]
+    perps = hype_dca.check_perps(
+        positions,
+        equity,
+        needs_fast_heartbeat(positions, orders, equity),
+        HYPE_DCA_MAX_DRAWDOWN,
+        HYPE_DCA_FALLBACK_HOUR,
+        now.hour,
+    )
+    profit, last_buy = _profit_since_last_hype_buy(client, perp_coins)
+    midnight = int(datetime(now.year, now.month, now.day).timestamp() * 1000)
+    cash = client.get_user_usdc_balance() or 0.0
+    unrealized = sum(
+        float(ap.get("position", {}).get("unrealizedPnl", 0) or 0) for ap in positions
+    )
+    return hype_dca.Status(
+        price=price,
+        tier=hype_dca.tier_amount(price, HYPE_DCA_MAX_PRICE, HYPE_DCA_STEP, HYPE_DCA_BASE_AMOUNT),
+        band=hype_dca.tier_range(price, HYPE_DCA_MAX_PRICE, HYPE_DCA_STEP),
+        avg=avg,
+        low=low,
+        high=high,
+        perps=perps,
+        bought_today=last_buy >= midnight,
+        profit=profit,
+        open_loss=min(unrealized, 0.0),
+        last_buy_ms=last_buy,
+        available=hype_dca.available(
+            profit, unrealized, HYPE_DCA_PROFIT_KEEP, cash, HYPE_DCA_BASE_USDC
+        ),
+        min_order=HYPE_DCA_MIN_ORDER_USD,
+        max_price=HYPE_DCA_MAX_PRICE,
+    )
+
+
+async def _maybe_alert_hype_buy(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState, perp_coins: set[str]
+) -> None:
+    """Once a day, to the private chat: a nudge to buy HYPE when every
+    condition in hype_dca.Status.conditions holds - HYPE under the ladder's
+    max price and below its 24h average, the perps account flat (or from the
+    fallback hour, within the allowed drawdown and not over-extended), no
+    HYPE bought yet today, and at least a minimum order's worth available."""
+    if not HYPE_DCA_BASE_USDC or _in_quiet_hours():
+        return
+    if time.monotonic() - state.hype_dca_checked_at < HYPE_DCA_CHECK_SECONDS:
+        return
+    state.hype_dca_checked_at = time.monotonic()
+    today = datetime.now().date().isoformat()
+    if _bot_state().get("hype_buy_alert_date") == today:
+        return
+    status = await asyncio.to_thread(_hype_buy_status, client, perp_coins)
+    if status.bought_today:
+        _save_bot_state("hype_buy_alert_date", today)
+        return
+    if not status.ready:
+        return
+    msg = format_hype_buy_alert(status, HYPE_DCA_PROFIT_KEEP)
+    log.info("HYPE buy alert: %s", msg)
+    if await notifier.send(msg, to="private"):
+        _save_bot_state("hype_buy_alert_date", today)
+
+
+async def handle_hype_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/hype: the HYPE buy figures on demand - what can be taken out, today's
+    ladder amount, and which of the alert's conditions hold right now."""
+    if not HYPE_DCA_BASE_USDC:
+        text = "The HYPE buy alert is off (HYPE_DCA_BASE_USDC isn't set)."
+    else:
+        try:
+            status = await asyncio.to_thread(
+                _hype_buy_status, context.bot_data["client"], context.bot_data["client"].get_perp_coin_names()
+            )
+            text = format_hype_buy_alert(status, HYPE_DCA_PROFIT_KEEP)
+        except Exception as exc:
+            log.error("HYPE buy status failed: %s", exc)
+            text = f"Couldn't work out the HYPE buy figures: {exc}"
+    await _reply_with_retry(
+        lambda: update.message.reply_text(text, parse_mode="HTML", reply_markup=_bot_keyboard())
+    )
 
 
 async def handle_post_account_command(
@@ -1545,6 +1678,10 @@ async def poll_loop(
                 await _maybe_send_weekly_report(client, notifier, state)
             except Exception as exc:
                 log.error("Weekly report error: %s", exc)
+            try:
+                await _maybe_alert_hype_buy(client, notifier, state, perp_coin_names)
+            except Exception as exc:
+                log.error("HYPE buy alert error: %s", exc)
             vault_active = settings.vault_tracking_enabled and not state.vault_needs_seed
             perps_active = settings.perps_tracking_enabled and not state.perps_needs_seed
 
@@ -1947,6 +2084,11 @@ async def run() -> None:
             "post_account",
             handle_post_account_command,
             filters=filters.Chat(int(TELEGRAM_CHAT_ID)),
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "hype", handle_hype_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
         )
     )
     application.add_handler(

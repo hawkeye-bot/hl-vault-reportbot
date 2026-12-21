@@ -44,6 +44,9 @@ class VaultState:
     # time.monotonic() of the last weekly performance report attempt
     # (main.py's _maybe_send_weekly_report), to space out retries.
     weekly_report_attempted_at: float = float("-inf")
+    # time.monotonic() of the last HYPE buy alert evaluation
+    # (main.py's _maybe_alert_hype_buy), to run it every few minutes only.
+    hype_dca_checked_at: float = float("-inf")
     # Set by /config's "update vault/user address" button to "vault" or
     # "user" while awaiting the next plain-text message as the new address
     # (see main.py's handle_config_reply); None the rest of the time. Also
@@ -577,6 +580,50 @@ def format_hype_buy(fills: list[dict], usdc_after: float | None = None) -> str:
         rows.append(("USDC after", f"${usdc_after:,.2f}"))
     return (
         "<b>HYPE bought for staking</b>\n"
+        f"{format_table(rows)}"
+    )
+
+
+def format_hype_buy_alert(status, keep_share: float) -> str:
+    """The HYPE buy message, from a hype_dca.Status - the same for the daily
+    alert (main.py's _maybe_alert_hype_buy) and the /hype reply. Leads with
+    today's buy - the ladder amount, capped at what the profit split allows
+    (`status.available`), never more than the ladder - then whether now is a
+    good moment and which conditions hold, then the detail: the ladder, the
+    timing context, and how `available` was worked out from the profit made
+    since the last HYPE buy."""
+    s = status
+    spend = 1 - keep_share
+    since = datetime.fromtimestamp(s.last_buy_ms / 1000)
+    lo, hi = s.band
+    rows = [
+        ("Price", f"${_format_price(s.price, 'HYPE')}"),
+        ("Ladder", f"${lo:,.0f}-{hi:,.0f}: ${s.tier:,.0f}/day" if s.tier else f"none at ${s.max_price:,.0f}+"),
+        ("24h avg", f"${_format_price(s.avg, 'HYPE')}"),
+        ("24h range", f"${_format_price(s.low, 'HYPE')}-{_format_price(s.high, 'HYPE')}"),
+        ("Perps", s.perps.reason),
+        ("Last buy", f"{since.day} {since:%b %H:%M}"),
+        ("Profit since", f"{'-' if s.profit < 0 else ''}${abs(s.profit):,.2f}"),
+    ]
+    if s.open_loss:
+        rows.append(("Open loss", f"-${abs(s.open_loss):,.2f}"))
+    net = s.profit + s.open_loss
+    rows.append((f"Wallet {keep_share * 100:.0f}%", f"${max(keep_share * net, 0):,.2f}"))
+    rows.append((f"HYPE {spend * 100:.0f}%", f"${s.available:,.2f}"))
+    # One title combining the day's buy (the ladder amount, capped at what
+    # the profit split allows - never more than the ladder) with whether to
+    # act on it now, so the message can't say two conflicting things.
+    amount = f"${s.buy:,.0f}" if s.buy == int(s.buy) else f"${s.buy:,.2f}"
+    capped = "" if s.buy == s.tier else " (capped)"
+    if s.buy < s.min_order:
+        title = "No HYPE buy today"
+    elif s.ready:
+        title = f"Buy {amount} HYPE now{capped}"
+    else:
+        title = f"Wait: {amount} HYPE today{capped}"
+    checks = "\n".join(f"{'✅' if ok else '❌'} {label}" for ok, label in s.conditions)
+    return (
+        f"<b>{title}</b>\n{checks}\n"
         f"{format_table(rows)}"
     )
 

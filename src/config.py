@@ -22,6 +22,22 @@ LIQUIDATION_WARN_THRESHOLD = float(os.getenv("LIQUIDATION_WARN_THRESHOLD", "0.1"
 # the last 90 days (see main.py's _performance_start_ms).
 PERFORMANCE_START_DATE = os.getenv("PERFORMANCE_START_DATE", "").strip()
 
+# Daily HYPE buy alert (main.py's _maybe_alert_hype_buy, src/hype_dca.py).
+# HYPE_DCA_BASE_USDC is the initial investment that's never spent; empty
+# turns the alert off. Profit since the last HYPE buy is split:
+# HYPE_DCA_PROFIT_KEEP of it stays in the wallet, the rest can buy HYPE.
+HYPE_DCA_BASE_USDC = float(os.getenv("HYPE_DCA_BASE_USDC", "0") or 0)
+HYPE_DCA_PROFIT_KEEP = float(os.getenv("HYPE_DCA_PROFIT_KEEP", "0.5"))
+# Ladder: HYPE_DCA_BASE_AMOUNT USD a day within HYPE_DCA_STEP below
+# HYPE_DCA_MAX_PRICE, doubling per further step down; nothing at or above it.
+HYPE_DCA_MAX_PRICE = float(os.getenv("HYPE_DCA_MAX_PRICE", "95"))
+HYPE_DCA_STEP = float(os.getenv("HYPE_DCA_STEP", "10"))
+HYPE_DCA_BASE_AMOUNT = float(os.getenv("HYPE_DCA_BASE_AMOUNT", "10"))
+# With a perps position open, the alert waits until this hour (local) and
+# then only if unrealized PnL is better than -HYPE_DCA_MAX_DRAWDOWN of equity.
+HYPE_DCA_FALLBACK_HOUR = int(os.getenv("HYPE_DCA_FALLBACK_HOUR", "18"))
+HYPE_DCA_MAX_DRAWDOWN = float(os.getenv("HYPE_DCA_MAX_DRAWDOWN", "0.005"))
+
 
 @dataclass
 class Settings:
