@@ -2088,8 +2088,7 @@ async def poll_loop(
                     and not state.sell_coverage_warned
                 ):
                     await notifier.send(
-                        f"🚨 <b>Vault Sell order mismatch</b>\n{format_sell_coverage_gap(gap)}\n"
-                        f"<i>The bot trading this vault may be offline.</i>",
+                        f"🚨 <b>Vault Sell order mismatch</b>\n{format_sell_coverage_gap(gap)}",
                         force=True,
                     )
                     state.sell_coverage_warned = True
@@ -2114,8 +2113,7 @@ async def poll_loop(
                     and not state.account_sell_coverage_warned
                 ):
                     await notifier.send(
-                        f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap)}\n"
-                        f"<i>The bot trading this account's perps may be offline.</i>",
+                        f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap)}",
                         force=True,
                     )
                     state.account_sell_coverage_warned = True
