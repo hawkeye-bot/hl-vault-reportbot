@@ -86,10 +86,10 @@ log = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def _bot_keyboard() -> ReplyKeyboardMarkup:
-    """The persistent reply keyboard, grouped by purpose, one row each:
-    live status (/vault, /perps, /hype), snapshots to this chat (/account,
-    /report), the same posted to the report channel (/post_account,
-    /post_report - only while one is set), then /config. /vault and /perps
+    """The persistent reply keyboard: live status (/vault, /perps, /hype),
+    then /account and /report each with its channel-posting counterpart
+    (/post_account, /post_report - only while a report chat is set) to its
+    right, then /config. /vault and /perps
     only appear while their tracking is enabled and /hype while the HYPE
     buy alert is configured. Built fresh for every message, since these can
     change at runtime."""
@@ -102,10 +102,11 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
         )
         if shown
     ]
+    post = settings.reports_separate
     rows = [
         status_row,
-        ["/account", "/report"],
-        ["/post_account", "/post_report"] if settings.reports_separate else [],
+        ["/account"] + (["/post_account"] if post else []),
+        ["/report"] + (["/post_report"] if post else []),
         ["/config"],
     ]
     return ReplyKeyboardMarkup([r for r in rows if r], resize_keyboard=True, is_persistent=True)
