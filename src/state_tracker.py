@@ -1,5 +1,6 @@
 """Tracks vault state between polls and formats fill notifications."""
 
+import html
 import math
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,9 @@ class VaultState:
     # time.monotonic() of the last HYPE buy alert evaluation
     # (main.py's _maybe_alert_hype_buy), to run it every few minutes only.
     hype_dca_checked_at: float = float("-inf")
+    # time.monotonic() of the last delisting check (main.py's
+    # _maybe_check_delistings), to run it every 15 minutes only.
+    delisting_checked_at: float = float("-inf")
     # Set by /config's "update vault/user address" button to "vault" or
     # "user" while awaiting the next plain-text message as the new address
     # (see main.py's handle_config_reply); None the rest of the time. Also
@@ -626,6 +630,73 @@ def format_hype_buy_alert(status, keep_share: float) -> str:
         f"<b>{title}</b>\n{checks}\n"
         f"{format_table(rows)}"
     )
+
+
+def _exposure_rows(coin: str, positions: list[dict], orders: list[dict]) -> list[tuple[str, str]]:
+    rows = []
+    for ap in positions:
+        pos = ap.get("position", {})
+        if pos.get("coin") == coin and float(pos.get("szi", 0) or 0):
+            pnl = float(pos.get("unrealizedPnl", 0) or 0)
+            side = "Long" if float(pos["szi"]) > 0 else "Short"
+            rows.append(("Position", f"{side} ${float(pos.get('positionValue', 0) or 0):,.2f}"))
+            rows.append(("PnL", f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"))
+    if not rows:
+        rows.append(("Position", "none"))
+    rows.append(("Open orders", str(sum(1 for o in orders if o.get("coin") == coin))))
+    return rows
+
+
+def format_delisting_alert(
+    coin: str, kind: str, positions: list[dict], orders: list[dict], match=None, change=None
+) -> str:
+    """Alert that a coin the trading bot has traded could get delisted
+    (main.py's _delisting_alerts), so it can be taken out of the bot's coin
+    list in time: a delisting announcement or vote (`match`, kind "delist"),
+    a leverage cut announced (`match`, kind "leverage") or seen in the API
+    (`change`, kind "leverage"), or the market delisted (`change`, kind
+    "delisted"). The bot's current exposure to the coin comes last."""
+    if kind == "delisted":
+        title = f"🚨 {coin} has been delisted on Hyperliquid"
+        advice = f"Remove {coin} from the bot's coin list."
+    elif kind == "delist":
+        title = f"🚨 Delisting announced: {coin}"
+        advice = (
+            f"Consider removing {coin} from the bot's coin list now. If validators vote "
+            "to delist, positions are settled and open orders canceled."
+        )
+    else:
+        cut = f" {change.old}x → {change.new}x" if change else ""
+        title = f"⚠️ Max leverage cut: {coin}{cut}"
+        advice = (
+            "Hyperliquid cuts leverage on coins its delisting criteria rate poorly - often "
+            f"a step before a delisting vote. Consider removing {coin} from the bot's coin list."
+        )
+    text = f"<b>{html.escape(title)}</b>\n{html.escape(advice)}"
+    if match is not None:
+        text += f"\n<blockquote>{html.escape(match.post.text[:800])}</blockquote>\n{match.post.url}"
+    return text + f"\n{format_table(_exposure_rows(coin, positions, orders))}"
+
+
+def format_delisting_overview(title: str, rows: list[tuple[str, int | None, list]]) -> str:
+    """Every warning sign for each coin (main.py's _delisting_overview):
+    rows are (coin, current max leverage, delisting.Note list). Coins with
+    signs first, each sign on its own line with a link where there's a
+    source; the rest summed up on one line."""
+    flagged = [r for r in rows if r[2]]
+    clean = [coin for coin, _, notes in rows if not notes]
+    lines = [f"<b>{html.escape(title)}</b>"]
+    if flagged:
+        lines.append("")
+        for coin, lev, notes in flagged:
+            lines.append(f"⚠️ <b>{html.escape(coin)}</b>" + (f" ({lev}x max)" if lev else ""))
+            for n in notes:
+                text = html.escape(n.text)
+                lines.append(f"   • <a href=\"{html.escape(n.url)}\">{text}</a>" if n.url else f"   • {text}")
+    if clean:
+        lines.append("")
+        lines.append(f"✅ No warning signs: {html.escape(', '.join(clean))}")
+    return "\n".join(lines)
 
 
 def format_unstuck_episode(episode: list[list[dict]]) -> str:

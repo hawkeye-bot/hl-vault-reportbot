@@ -40,7 +40,7 @@ from src.config import (
 )
 from src.chart import render_candles
 from src.hl_client import HyperliquidClient
-from src import hype_dca
+from src import delisting, hype_dca
 from src.notifier import TelegramNotifier, _in_quiet_hours
 from src.report_pdf import render as render_report_pdf
 from src.state_tracker import (
@@ -53,6 +53,8 @@ from src.state_tracker import (
     format_account_position_status,
     format_fill,
     format_hype_buy,
+    format_delisting_alert,
+    format_delisting_overview,
     format_hype_buy_alert,
     hype_buy_usdc_spent,
     format_open_orders,
@@ -125,6 +127,8 @@ WEEKLY_REPORT_RETRY_SECONDS = 15 * 60  # after a failed attempt
 # week the weekly report last went out and the day the HYPE buy alert last
 # went out, so neither is sent twice.
 REPORT_STATE_FILE = Path(__file__).parent / "report_state.json"
+DELISTING_CHECK_SECONDS = 15 * 60  # how often announcements and perp meta are checked
+ANNOUNCEMENTS_TIMEOUT_SECONDS = 15
 HYPE_DCA_CHECK_SECONDS = 5 * 60  # how often the HYPE buy conditions are evaluated
 HYPE_DCA_MIN_ORDER_USD = 10.0  # Hyperliquid's minimum order value
 PRICE_DECIMALS_REFRESH_SECONDS = 60 * 60  # a coin's tick only shifts when its price crosses a power of 10
@@ -986,7 +990,7 @@ def _bot_state() -> dict:
         return {}
 
 
-def _save_bot_state(key: str, value: str) -> None:
+def _save_bot_state(key: str, value) -> None:
     REPORT_STATE_FILE.write_text(json.dumps({**_bot_state(), key: value}))
 
 
@@ -1107,6 +1111,163 @@ async def _maybe_alert_hype_buy(
     log.info("HYPE buy alert: %s", msg)
     if await notifier.send(msg, to="private"):
         _save_bot_state("hype_buy_alert_date", today)
+
+
+def _traded_coins(
+    client: HyperliquidClient,
+    perp_coins: set[str],
+    state: dict,
+    positions: list[dict],
+    orders: list[dict],
+) -> tuple[set[str], set[str], dict]:
+    """Every perp coin the trading bot has ever traded on USER_ADDRESS (its
+    coin list isn't readable, so it's derived from fills), plus anything
+    open or with resting orders now. Cached in REPORT_STATE_FILE
+    (traded_coins, traded_coins_until_ms) and topped up from new fills only.
+    Returns all coins, the ones not seen before (all of them on the first
+    run), and the state updates to save. `positions`/`orders` are the
+    current ones (orders already filtered to perps), passed in since the
+    caller needs them anyway."""
+    known = state.get("traded_coins")
+    since = state.get("traded_coins_until_ms", 0)
+    now_ms = int(time.time() * 1000)
+    coins = set(known or [])
+    coins |= {f["coin"] for f in client.get_user_fills_paginated(since) if f.get("coin") in perp_coins}
+    coins |= {ap["position"]["coin"] for ap in positions if float(ap["position"].get("szi", 0) or 0)}
+    coins |= {o["coin"] for o in orders}
+    new = coins - set(known) if known is not None else set(coins)
+    # A few minutes' overlap, so a fill reported late isn't skipped.
+    updates = {"traded_coins": sorted(coins), "traded_coins_until_ms": now_ms - 5 * 60_000}
+    return coins, new, updates
+
+
+def _fetch_announcements(query: str | None = None) -> list[delisting.Post]:
+    """Recent posts of Hyperliquid's announcements channel, or with `query`
+    the channel's search results for it."""
+    resp = requests.get(
+        delisting.CHANNEL_URL,
+        params={"q": query} if query else None,
+        timeout=ANNOUNCEMENTS_TIMEOUT_SECONDS,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    resp.raise_for_status()
+    posts = delisting.parse_posts(resp.text)
+    if not posts and not query:
+        raise RuntimeError("no posts found - the announcements page layout may have changed")
+    return posts
+
+
+def _delisting_overview(client: HyperliquidClient, coins: set[str], title: str) -> str:
+    """Every current warning sign for `coins` - past announcements (the
+    channel's search, per coin), leverage tier and delisted status (perp
+    meta) - for /delisting, the first run, and a
+    coin the bot trades for the first time."""
+    universe = {a["name"]: a for a in client.info.meta()["universe"]}
+    rows = []
+    for coin in sorted(coins):
+        try:
+            matches = delisting.find_matches(_fetch_announcements(coin), {coin})
+        except Exception as exc:
+            log.warning("Could not search announcements for %s: %s", coin, exc)
+            matches = []
+        asset = universe.get(coin)
+        notes = delisting.risk_notes(coin, matches, asset)
+        rows.append((coin, int(asset["maxLeverage"]) if asset else None, notes))
+    return format_delisting_overview(title, rows)
+
+
+def _delisting_alerts(client: HyperliquidClient, perp_coins: set[str]) -> tuple[list[str], dict]:
+    """Messages for every new delisting signal on a coin the bot has ever
+    traded, plus the state to remember once they're sent (REPORT_STATE_FILE)
+    - saved by the caller only after sending, so a failed send is retried
+    next check. A coin seen for the first time (every coin on the first run)
+    gets a risk overview instead, and only has its current state recorded,
+    so old posts and existing levels don't raise alerts. See
+    src/delisting.py."""
+    state = _bot_state()
+    positions = client.get_user_open_positions()
+    orders = [o for o in client.get_user_open_orders() if o.get("coin") in perp_coins]
+    coins, new_coins, updates = _traded_coins(client, perp_coins, state, positions, orders)
+    watched = coins - new_coins
+    messages: list[str] = []
+
+    if new_coins:
+        first_run = state.get("traded_coins") is None
+        title = (
+            "Delisting risk overview"
+            if first_run
+            else f"New coin traded: {', '.join(sorted(new_coins))} - delisting risk check"
+        )
+        messages.append(_delisting_overview(client, new_coins, title))
+
+    # Announcements channel - a failure here mustn't block the other checks
+    try:
+        posts = _fetch_announcements()
+    except Exception as exc:
+        log.warning("Could not read Hyperliquid announcements: %s", exc)
+    else:
+        last_seen = state.get("announcements_last_post")
+        if last_seen is not None:
+            new_posts = [p for p in posts if p.id > last_seen]
+            for m in delisting.find_matches(new_posts, watched):
+                messages.append(format_delisting_alert(m.coin, m.kind, positions, orders, match=m))
+        updates["announcements_last_post"] = max(p.id for p in posts)
+
+    # Perp meta: leverage cuts and delisted markets
+    universe = client.info.meta()["universe"]
+    known_leverage = state.get("max_leverage", {})
+    known_delisted = set(state.get("delisted_seen", []))
+    for change in delisting.meta_changes(universe, watched, known_leverage, known_delisted):
+        messages.append(format_delisting_alert(change.coin, change.kind, positions, orders, change=change))
+    traded = [a for a in universe if a.get("name") in coins]
+    updates["max_leverage"] = {
+        **known_leverage,
+        **{a["name"]: int(a.get("maxLeverage", 0) or 0) for a in traded},
+    }
+    updates["delisted_seen"] = sorted(known_delisted | {a["name"] for a in traded if a.get("isDelisted")})
+
+    return messages, updates
+
+
+async def _maybe_check_delistings(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState, perp_coins: set[str]
+) -> None:
+    """Every DELISTING_CHECK_SECONDS: alert the private chat, past quiet
+    hours, about any sign a coin the trading bot has traded could get
+    delisted, so it can be taken out of the bot's coin list in time."""
+    if time.monotonic() - state.delisting_checked_at < DELISTING_CHECK_SECONDS:
+        return
+    state.delisting_checked_at = time.monotonic()
+    messages, updates = await asyncio.to_thread(_delisting_alerts, client, perp_coins)
+    for msg in messages:
+        log.warning("Delisting alert: %s", msg)
+        if not await notifier.send(msg, force=True, to="private"):
+            return  # not remembered, so it's raised again next check
+    for key, value in updates.items():
+        _save_bot_state(key, value)
+
+
+async def handle_delisting_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/delisting: the delisting risk overview for every coin the trading
+    bot has traded, on demand."""
+    client = context.bot_data["client"]
+    try:
+        def build() -> str:
+            perp_coins = client.get_perp_coin_names()
+            orders = [o for o in client.get_user_open_orders() if o.get("coin") in perp_coins]
+            coins, _, _ = _traded_coins(
+                client, perp_coins, _bot_state(), client.get_user_open_positions(), orders
+            )
+            return _delisting_overview(client, coins, "Delisting risk overview")
+        text = await asyncio.to_thread(build)
+    except Exception as exc:
+        log.error("Delisting overview failed: %s", exc)
+        text = f"Couldn't build the delisting overview: {exc}"
+    await _reply_with_retry(
+        lambda: update.message.reply_text(
+            text, parse_mode="HTML", reply_markup=_bot_keyboard(), disable_web_page_preview=True
+        )
+    )
 
 
 async def handle_hype_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1688,6 +1849,10 @@ async def poll_loop(
                 await _maybe_alert_hype_buy(client, notifier, state, perp_coin_names)
             except Exception as exc:
                 log.error("HYPE buy alert error: %s", exc)
+            try:
+                await _maybe_check_delistings(client, notifier, state, perp_coin_names)
+            except Exception as exc:
+                log.error("Delisting check error: %s", exc)
             vault_active = settings.vault_tracking_enabled and not state.vault_needs_seed
             perps_active = settings.perps_tracking_enabled and not state.perps_needs_seed
 
@@ -2090,6 +2255,11 @@ async def run() -> None:
             "post_account",
             handle_post_account_command,
             filters=filters.Chat(int(TELEGRAM_CHAT_ID)),
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "delisting", handle_delisting_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
         )
     )
     application.add_handler(
