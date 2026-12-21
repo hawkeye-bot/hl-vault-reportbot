@@ -175,6 +175,7 @@ def _table(figs: list, report: Report) -> None:
     fig, y = next_row()
     fig.add_artist(plt.Line2D([0.07, 0.93], [y + ROW_H - 0.008] * 2, color=GRID, linewidth=0.8, transform=fig.transFigure))
     fig.text(cols[0] + 0.005, y, "Since start", fontsize=9.5, color=INK, weight="bold")
+    fig.text(cols[0] + 0.12, y, f"({_date(report.start)})", fontsize=8, color=MUTED)
     since = MonthRow(
         "Since start", "", report.since_start, report.drawdown, report.trades, report.win_rate,
         hype_bought=report.hype_bought,
