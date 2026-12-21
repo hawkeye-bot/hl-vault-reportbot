@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from matplotlib.patches import FancyBboxPatch  # noqa: E402
 
-from src.performance import Report  # noqa: E402
+from src.performance import MonthRow, Report  # noqa: E402
 
 INK = "#1f2328"
 MUTED = "#656d76"
@@ -54,7 +54,7 @@ def _tile(fig, x: float, y: float, w: float, h: float, label: str, value: str, c
     fig.text(cx, y + 0.012, sub, ha="center", va="bottom", fontsize=7.5, color=MUTED)
 
 
-def _figure(report: Report):
+def _figures(report: Report) -> list:
     fig = plt.figure(figsize=A4)
     fig.text(0.07, 0.955, f"{report.title} — performance report", fontsize=18, weight="bold", color=INK)
     fig.text(
@@ -80,11 +80,12 @@ def _figure(report: Report):
     ax = fig.add_axes([0.1, 0.5, 0.83, 0.25])
     times = [datetime.fromtimestamp(t / 1000) for t in report.index.times]
     cum = [(v - 1) * 100 for v in report.index.values]
-    # Steps: the value holds until the next point (for Perps, the next
-    # closed trade), rather than sloping between points.
-    ax.plot(times, cum, color=LINE, linewidth=1.6, drawstyle="steps-post")
-    ax.fill_between(times, cum, 0, where=[c >= 0 for c in cum], color=POS, alpha=0.12, step="post", linewidth=0)
-    ax.fill_between(times, cum, 0, where=[c < 0 for c in cum], color=NEG, alpha=0.12, step="post", linewidth=0)
+    # A closed-trades index holds its value until the next close, so it's
+    # drawn as steps; a sampled equity index slopes between points.
+    step = {"step": "post"} if report.index.step else {"interpolate": True}
+    ax.plot(times, cum, color=LINE, linewidth=1.6, drawstyle="steps-post" if report.index.step else "default")
+    ax.fill_between(times, cum, 0, where=[c >= 0 for c in cum], color=POS, alpha=0.12, linewidth=0, **step)
+    ax.fill_between(times, cum, 0, where=[c < 0 for c in cum], color=NEG, alpha=0.12, linewidth=0, **step)
     ax.axhline(0, color=MUTED, linewidth=0.8)
     ax.set_title("Cumulative return from closed trades" if report.title == "Perps" else "Cumulative return since start", loc="left", fontsize=11, color=INK, weight="bold", pad=10)
     ax.yaxis.set_major_formatter(lambda v, _: "0%" if abs(v) < 1e-9 else f"{v:+g}%")
@@ -98,47 +99,79 @@ def _figure(report: Report):
     ax.tick_params(colors=MUTED, labelsize=8)
     ax.set_xlim(times[0], times[-1])
 
-    # Monthly table
-    show_trades = report.trades is not None
-    headers = ["Month", "Return", "Max drawdown"] + (["Closed trades", "Win rate"] if show_trades else [])
-    cols = [0.07, 0.48, 0.63, 0.79, 0.93] if show_trades else [0.07, 0.6, 0.8]
-    top = 0.43
-    fig.text(0.07, top, "Per month", fontsize=11, weight="bold", color=INK)
-    y = top - 0.03
-    for i, h in enumerate(headers):
-        fig.text(cols[i], y, h, fontsize=8.5, color=MUTED, ha="left" if i == 0 else "right")
-    fig.add_artist(plt.Line2D([0.07, 0.93], [y - 0.008, y - 0.008], color=GRID, linewidth=0.8, transform=fig.transFigure))
-    row_h = 0.026
-    rows = list(reversed(report.months))[:12]
-    for r in rows:
-        y -= row_h
-        fig.text(cols[0], y, r.label, fontsize=9.5, color=INK)
-        if r.span:
-            fig.text(cols[0] + 0.155, y, f"({r.span})", fontsize=8, color=MUTED)
-        fig.text(cols[1], y, _pct(r.ret), fontsize=9.5, color=_color(r.ret), ha="right", weight="bold")
-        fig.text(cols[2], y, _pct(r.drawdown), fontsize=9.5, color=INK if r.drawdown == 0 else NEG, ha="right")
-        if show_trades:
-            fig.text(cols[3], y, str(r.trades), fontsize=9.5, color=INK, ha="right")
-            fig.text(cols[4], y, f"{r.win_rate * 100:.0f}%" if r.win_rate is not None else "–",
-                     fontsize=9.5, color=INK, ha="right")
-    if show_trades:
-        y -= row_h
-        fig.add_artist(plt.Line2D([0.07, 0.93], [y + row_h - 0.008] * 2, color=GRID, linewidth=0.8, transform=fig.transFigure))
-        fig.text(cols[0], y, "Since start", fontsize=9.5, color=INK, weight="bold")
-        fig.text(cols[1], y, _pct(report.since_start), fontsize=9.5, color=_color(report.since_start), ha="right", weight="bold")
-        fig.text(cols[2], y, _pct(report.drawdown), fontsize=9.5, color=NEG if report.drawdown < 0 else INK, ha="right")
-        fig.text(cols[3], y, str(report.trades), fontsize=9.5, color=INK, ha="right", weight="bold")
-        fig.text(cols[4], y, f"{report.win_rate * 100:.0f}%" if report.win_rate is not None else "–",
-                 fontsize=9.5, color=INK, ha="right", weight="bold")
+    figs = [fig]
+    _table(figs, report)
+    return figs
 
-    return fig
+
+TABLE_BOTTOM = 0.05  # below this a row moves to a continuation page
+ROW_H = 0.024
+
+
+def _table(figs: list, report: Report) -> None:
+    """The per-month table, each month followed by its weeks (newest first),
+    then a "Since start" row. Starts below the chart on the first page and
+    continues on extra pages (appended to `figs`) when it runs long."""
+    show_trades = report.trades is not None
+    headers = ["Period", "Return", "Max drawdown"] + (["Closed trades", "Win rate"] if show_trades else [])
+    cols = [0.07, 0.48, 0.63, 0.79, 0.93] if show_trades else [0.07, 0.6, 0.8]
+
+    def header(fig, y: float) -> float:
+        for i, h in enumerate(headers):
+            fig.text(cols[i], y, h, fontsize=8.5, color=MUTED, ha="left" if i == 0 else "right")
+        fig.add_artist(plt.Line2D([0.07, 0.93], [y - 0.008] * 2, color=GRID, linewidth=0.8, transform=fig.transFigure))
+        return y - 0.006
+
+    fig = figs[-1]
+    fig.text(0.07, 0.43, "Per month and week", fontsize=11, weight="bold", color=INK)
+    y = header(fig, 0.40)
+
+    def next_row() -> tuple:
+        nonlocal fig, y
+        if y - ROW_H < TABLE_BOTTOM:
+            fig = plt.figure(figsize=A4)
+            figs.append(fig)
+            fig.text(0.07, 0.955, f"{report.title} — performance report (continued)", fontsize=14, weight="bold", color=INK)
+            y = header(fig, 0.91)
+        y -= ROW_H
+        return fig, y
+
+    def values(fig, y: float, r, size: float, weight: str) -> None:
+        fig.text(cols[1], y, _pct(r.ret), fontsize=size, color=_color(r.ret), ha="right", weight="bold")
+        fig.text(cols[2], y, _pct(r.drawdown), fontsize=size, color=INK if r.drawdown == 0 else NEG, ha="right", weight=weight)
+        if show_trades:
+            fig.text(cols[3], y, str(r.trades), fontsize=size, color=INK, ha="right", weight=weight)
+            fig.text(cols[4], y, f"{r.win_rate * 100:.0f}%" if r.win_rate is not None else "–",
+                     fontsize=size, color=INK, ha="right", weight=weight)
+
+    for month in reversed(report.months):
+        fig, y = next_row()
+        fig.patches.append(
+            plt.Rectangle((0.07, y - 0.008), 0.86, ROW_H, transform=fig.transFigure,
+                          facecolor=TILE, edgecolor="none")
+        )
+        fig.text(cols[0] + 0.005, y, month.label, fontsize=9.5, color=INK, weight="bold")
+        if month.span:
+            fig.text(cols[0] + 0.12, y, f"({month.span})", fontsize=8, color=MUTED)
+        values(fig, y, month, 9.5, "bold")
+        for week in reversed(month.weeks):
+            fig, y = next_row()
+            fig.text(cols[0] + 0.025, y, week.label, fontsize=8.5, color=INK)
+            fig.text(cols[0] + 0.12, y, week.span, fontsize=8, color=MUTED)
+            values(fig, y, week, 8.5, "normal")
+
+    fig, y = next_row()
+    fig.add_artist(plt.Line2D([0.07, 0.93], [y + ROW_H - 0.008] * 2, color=GRID, linewidth=0.8, transform=fig.transFigure))
+    fig.text(cols[0] + 0.005, y, "Since start", fontsize=9.5, color=INK, weight="bold")
+    since = MonthRow("Since start", "", report.since_start, report.drawdown, report.trades, report.win_rate)
+    values(fig, y, since, 9.5, "bold")
 
 
 def render(reports: list[Report]) -> bytes:
     buf = io.BytesIO()
     with PdfPages(buf, metadata={"Title": "Performance report"}) as pdf:
         for report in reports:
-            fig = _figure(report)
-            pdf.savefig(fig)
-            plt.close(fig)
+            for fig in _figures(report):
+                pdf.savefig(fig)
+                plt.close(fig)
     return buf.getvalue()

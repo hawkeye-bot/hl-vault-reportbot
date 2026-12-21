@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Below this equity ($) a step's return is skipped: a near-empty account makes
 # a percentage meaningless (and would blow up the chained index).
@@ -146,12 +146,18 @@ class Index:
 
     times: list[int] = field(default_factory=list)
     values: list[float] = field(default_factory=list)
+    # True for a closed-trades index, which only moves when a trade closes,
+    # so between points it holds the last value. False for an equity-based
+    # index (sampled history), which is interpolated linearly between points.
+    step: bool = False
 
     def at(self, t: int) -> float:
-        """Value as of t: the last point at or before it (a step function,
-        since a closed-trades index only moves when a trade closes)."""
         j = bisect.bisect_right(self.times, t)
-        return self.values[max(j - 1, 0)]
+        if self.step or j == 0 or j >= len(self.times):
+            return self.values[min(max(j - 1, 0), len(self.values) - 1)]
+        t0, t1 = self.times[j - 1], self.times[j]
+        v0, v1 = self.values[j - 1], self.values[j]
+        return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
 
     @property
     def start(self) -> int:
@@ -263,7 +269,7 @@ def closed_trades_index(
     def cash(t: int) -> float:
         return cash_now - suffix[bisect.bisect_right(times, t)]
 
-    idx = Index([start_ms], [1.0])
+    idx = Index([start_ms], [1.0], step=True)
     value = 1.0
     for tr in trades:
         if tr.close_t < start_ms:
@@ -280,12 +286,16 @@ def closed_trades_index(
 
 @dataclass
 class MonthRow:
+    """One row of the report's table: a calendar month, or (in `weeks`) one
+    of its weeks."""
+
     label: str
-    span: str  # e.g. "4-21 Dec" for a partial month, "" for a full one
+    span: str  # e.g. "4-21 Dec" for a partial month or any week, "" for a full month
     ret: float
     drawdown: float
     trades: int | None
     win_rate: float | None
+    weeks: list["MonthRow"] = field(default_factory=list)
 
 
 def _month_starts(a: int, b: int) -> list[datetime]:
@@ -298,27 +308,55 @@ def _month_starts(a: int, b: int) -> list[datetime]:
     return out
 
 
+def _span(a: int, b: int) -> str:
+    """Days covered by [a, b), e.g. "4-21 Dec" or "7 Dec". b is exclusive
+    (the next period's first moment when this one is complete), so step back
+    1 ms to name the last day it covers."""
+    da, db = datetime.fromtimestamp(a / 1000), datetime.fromtimestamp((b - 1) / 1000)
+    return f"{da.day}-{db.day} {db:%b}" if (da.month, da.day) != (db.month, db.day) else f"{db.day} {db:%b}"
+
+
+def _row(
+    idx: Index, risk: Index, trades: list[Trade] | None, label: str, span: str, a: int, b: int
+) -> MonthRow:
+    n = wins = None
+    if trades is not None:
+        # The period ending now also takes a trade closed at exactly now.
+        in_period = [tr for tr in trades if a <= tr.close_t < b or (b == idx.end and tr.close_t >= a)]
+        n = len(in_period)
+        wins = sum(tr.pnl > 0 for tr in in_period) / n if n else None
+    return MonthRow(label, span, period_return(idx, a, b), max_drawdown(risk, a, b), n, wins)
+
+
+def _weeks(idx: Index, risk: Index, trades: list[Trade] | None, a: int, b: int) -> list[MonthRow]:
+    """Monday-to-Sunday weeks within [a, b) (one month, already clipped to
+    the report's range), each cut at the month's edges so a month's weeks
+    cover exactly that month."""
+    rows = []
+    d = datetime.fromtimestamp(a / 1000)
+    monday = datetime(d.year, d.month, d.day) - timedelta(days=d.weekday())
+    while int(monday.timestamp() * 1000) < b:
+        nxt = monday + timedelta(days=7)
+        wa = max(int(monday.timestamp() * 1000), a)
+        wb = min(int(nxt.timestamp() * 1000), b)
+        if wb > wa:
+            rows.append(_row(idx, risk, trades, f"Week {monday.isocalendar()[1]}", _span(wa, wb), wa, wb))
+        monday = nxt
+    return rows
+
+
 def monthly(idx: Index, trades: list[Trade] | None, risk: Index | None = None) -> list[MonthRow]:
-    """Per calendar month: return from `idx`, max drawdown from `risk`
-    (defaults to `idx`)."""
+    """Per calendar month, each with its weeks: return from `idx`, max
+    drawdown from `risk` (defaults to `idx`)."""
     risk = risk or idx
     rows = []
     for m in _month_starts(idx.start, idx.end):
         nxt = datetime(m.year + (m.month == 12), m.month % 12 + 1, 1)
         ms, me = int(m.timestamp() * 1000), int(nxt.timestamp() * 1000)
         a, b = max(ms, idx.start), min(me, idx.end)
-        span = ""
-        if a > ms or b < me:
-            # b is exclusive (next month's first moment when the month is
-            # complete), so step back 1 ms to name the last day it covers.
-            da, db = datetime.fromtimestamp(a / 1000), datetime.fromtimestamp((b - 1) / 1000)
-            span = f"{da.day}-{db.day} {db:%b}" if (da.month, da.day) != (db.month, db.day) else f"{db.day} {db:%b}"
-        n = wins = None
-        if trades is not None:
-            in_month = [tr for tr in trades if a <= tr.close_t < b or (b == idx.end and tr.close_t >= a)]
-            n = len(in_month)
-            wins = sum(tr.pnl > 0 for tr in in_month) / n if n else None
-        rows.append(MonthRow(f"{m:%b %Y}", span, period_return(idx, a, b), max_drawdown(risk, a, b), n, wins))
+        row = _row(idx, risk, trades, f"{m:%b %Y}", _span(a, b) if a > ms or b < me else "", a, b)
+        row.weeks = _weeks(idx, risk, trades, a, b)
+        rows.append(row)
     return rows
 
 
