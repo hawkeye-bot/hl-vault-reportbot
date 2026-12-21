@@ -19,7 +19,7 @@ POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
 LIQUIDATION_WARN_THRESHOLD = float(os.getenv("LIQUIDATION_WARN_THRESHOLD", "0.1"))
 # When the perps strategy started trading (YYYY-MM-DD, local time) - the
 # performance report's "since start" and first month begin here. Empty means
-# the first point in the history where the account held real capital.
+# the last 90 days (see main.py's _performance_start_ms).
 PERFORMANCE_START_DATE = os.getenv("PERFORMANCE_START_DATE", "").strip()
 
 
