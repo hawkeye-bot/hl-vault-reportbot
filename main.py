@@ -86,25 +86,30 @@ log = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def _bot_keyboard() -> ReplyKeyboardMarkup:
-    """The persistent reply keyboard - /vault and /perps only appear while
-    their tracking is enabled (see /config). Built fresh for every message,
-    since tracking can be toggled at runtime."""
+    """The persistent reply keyboard, grouped by purpose, one row each:
+    live status (/vault, /perps, /hype), snapshots to this chat (/account,
+    /report), the same posted to the report channel (/post_account,
+    /post_report - only while one is set), then /config. /vault and /perps
+    only appear while their tracking is enabled and /hype while the HYPE
+    buy alert is configured. Built fresh for every message, since these can
+    change at runtime."""
     status_row = [
         cmd
-        for cmd, enabled in (
+        for cmd, shown in (
             ("/vault", settings.vault_tracking_enabled),
             ("/perps", settings.perps_tracking_enabled),
+            ("/hype", bool(HYPE_DCA_BASE_USDC)),
         )
-        if enabled
+        if shown
     ]
-    account_row = (
-        ["/account"]
-        + (["/post_account"] if settings.reports_separate else [])
-        + (["/hype"] if HYPE_DCA_BASE_USDC else [])
-    )
-    report_row = ["/report"] + (["/post_report"] if settings.reports_separate else [])
-    rows = ([status_row] if status_row else []) + [account_row, report_row, ["/config"]]
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+    rows = [
+        status_row,
+        ["/account", "/report"],
+        ["/post_account", "/post_report"] if settings.reports_separate else [],
+        ["/config"],
+    ]
+    return ReplyKeyboardMarkup([r for r in rows if r], resize_keyboard=True, is_persistent=True)
+
 
 FIRST_ENTRY_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
 SELL_COVERAGE_GAP_STREAK_THRESHOLD = 3  # consecutive cycles before warning
