@@ -91,7 +91,7 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
     """The persistent reply keyboard: live status (/vault, /perps, /hype),
     then /account and /report each with its channel-posting counterpart
     (/post_account, /post_report - only while a report chat is set) to its
-    right, then /config. /vault and /perps
+    right, then /delisting and /config. /vault and /perps
     only appear while their tracking is enabled and /hype while the HYPE
     buy alert is configured. Built fresh for every message, since these can
     change at runtime."""
@@ -109,7 +109,7 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
         status_row,
         ["/account"] + (["/post_account"] if post else []),
         ["/report"] + (["/post_report"] if post else []),
-        ["/config"],
+        ["/delisting", "/config"],
     ]
     return ReplyKeyboardMarkup([r for r in rows if r], resize_keyboard=True, is_persistent=True)
 
