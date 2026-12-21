@@ -247,3 +247,57 @@ class HyperliquidClient:
             )
         except Exception:
             return {}
+
+    def get_user_fills_paginated(self, start_time_ms: int) -> list[dict]:
+        """All of USER_ADDRESS's fills since `start_time_ms`, oldest first.
+        `user_fills_by_time` returns at most 2000 per call, so this pages
+        forward from the last fill's time until a short page comes back."""
+        fills: list[dict] = []
+        seen: set = set()
+        start = start_time_ms
+        while True:
+            page = self.info.user_fills_by_time(self.user_address, start)
+            new = [f for f in page if f.get("tid") not in seen]
+            for f in new:
+                seen.add(f.get("tid"))
+            fills.extend(new)
+            if len(page) < 2000 or not new:
+                break
+            start = max(f["time"] for f in page)
+        return sorted(fills, key=lambda f: f["time"])
+
+    def get_user_ledger_since(self, start_time_ms: int) -> list[dict]:
+        """USER_ADDRESS's non-funding ledger updates (deposits, withdrawals,
+        vault deposits/withdrawals, transfers, lending, staking moves) since
+        `start_time_ms`, oldest first, paged the same way as fills."""
+        updates: list[dict] = []
+        seen: set = set()
+        start = start_time_ms
+        while True:
+            page = self.info.user_non_funding_ledger_updates(self.user_address, start)
+            new = [u for u in page if (u.get("hash"), u.get("time"), str(u.get("delta"))) not in seen]
+            for u in new:
+                seen.add((u.get("hash"), u.get("time"), str(u.get("delta"))))
+            updates.extend(new)
+            if len(page) < 2000 or not new:
+                break
+            start = max(u["time"] for u in page)
+        return sorted(updates, key=lambda u: u["time"])
+
+    def get_user_funding_since(self, start_time_ms: int) -> list[dict]:
+        """USER_ADDRESS's funding payments since `start_time_ms`, oldest first
+        (`delta.usdc` positive = received), paged forward like fills since
+        each call returns a limited number of entries."""
+        entries: list[dict] = []
+        seen: set = set()
+        start = start_time_ms
+        while True:
+            page = self.info.user_funding_history(self.user_address, start)
+            new = [e for e in page if (e["time"], e["delta"].get("coin")) not in seen]
+            for e in new:
+                seen.add((e["time"], e["delta"].get("coin")))
+            entries.extend(new)
+            if len(page) < 500 or not new:
+                break
+            start = max(e["time"] for e in page)
+        return sorted(entries, key=lambda e: e["time"])

@@ -126,3 +126,30 @@ class TelegramNotifier:
             ),
             to,
         )
+
+    async def send_document(
+        self,
+        document: bytes,
+        filename: str,
+        caption: str = "",
+        reply_markup=None,
+        force: bool = False,
+        to: str = "both",
+    ) -> bool:
+        """Send a file (e.g. the performance report PDF), with the same
+        quiet-hours, timeout and target handling as send(). Returns whether
+        it was sent anywhere."""
+        if not force and _in_quiet_hours():
+            return False
+        return await self._deliver(
+            "document send",
+            lambda chat_id: self.bot.send_document(
+                chat_id=chat_id,
+                document=document,
+                filename=filename,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=self._markup(chat_id, reply_markup),
+            ),
+            to,
+        )

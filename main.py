@@ -4,7 +4,10 @@ import os
 import re
 import socket
 import sys
+import json
 import time
+from datetime import datetime
+from pathlib import Path
 
 import requests
 from dotenv import find_dotenv, set_key
@@ -19,8 +22,10 @@ from telegram.ext import (
     filters,
 )
 
+from src import performance
 from src.config import (
     LIQUIDATION_WARN_THRESHOLD,
+    PERFORMANCE_START_DATE,
     POLL_INTERVAL_SECONDS,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
@@ -29,6 +34,7 @@ from src.config import (
 from src.chart import render_candles
 from src.hl_client import HyperliquidClient
 from src.notifier import TelegramNotifier
+from src.report_pdf import render as render_report_pdf
 from src.state_tracker import (
     VaultState,
     assign_order_numbers,
@@ -83,7 +89,8 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
         if enabled
     ]
     account_row = ["/account"] + (["/post_account"] if settings.reports_separate else [])
-    rows = ([status_row] if status_row else []) + [account_row, ["/config"]]
+    report_row = ["/report"] + (["/post_report"] if settings.reports_separate else [])
+    rows = ([status_row] if status_row else []) + [account_row, report_row, ["/config"]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 FIRST_ENTRY_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000  # 30 days
@@ -92,6 +99,12 @@ CHART_INTERVAL = "15m"
 CHART_LOOKBACK_MS = 12 * 60 * 60 * 1000  # 12 hours of 15m candles on buy fill charts
 EUR_RATE_TIMEOUT_SECONDS = 10
 HYPE_BUY_SETTLE_MS = 60 * 1000  # wait this long after an order's last fill before announcing it
+WEEKLY_REPORT_WEEKDAY = 0  # Monday
+WEEKLY_REPORT_HOUR = 8  # local time
+WEEKLY_REPORT_RETRY_SECONDS = 15 * 60  # after a failed attempt
+# Remembers the ISO week the weekly report last went out, so a restart
+# doesn't send it twice. Gitignored.
+REPORT_STATE_FILE = Path(__file__).parent / "report_state.json"
 PRICE_DECIMALS_REFRESH_SECONDS = 60 * 60  # a coin's tick only shifts when its price crosses a power of 10
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
@@ -802,6 +815,178 @@ async def handle_account_command(update: Update, context: ContextTypes.DEFAULT_T
         )
 
 
+def _performance_start_ms() -> int:
+    """When the perps strategy started: PERFORMANCE_START_DATE, else 90 days
+    back (only trades that closed with real capital behind them count, see
+    performance.MIN_EQUITY, so an earlier near-empty stretch adds nothing)."""
+    if PERFORMANCE_START_DATE:
+        return int(datetime.strptime(PERFORMANCE_START_DATE, "%Y-%m-%d").timestamp() * 1000)
+    return int(time.time() * 1000) - 90 * 86_400_000
+
+
+def _performance_reports(client: HyperliquidClient) -> list[performance.Report]:
+    """One Report per tracked side: Perps (USER_ADDRESS's own perp trading)
+    and, only while vault tracking is enabled, the Vault. See
+    src/performance.py for the method."""
+    reports = []
+    if settings.perps_tracking_enabled:
+        start = _performance_start_ms()
+        # Fetched from a month before the start, so a position already open
+        # at the start still gets its whole cycle's fees and funding.
+        since = start - 30 * 86_400_000
+        perp_coins = client.get_perp_coin_names()
+        fills = client.get_user_fills_paginated(since)
+        funding = client.get_user_funding_since(since)
+        flows = performance.usdc_flows(
+            client.get_user_ledger_since(since), fills, perp_coins, settings.user_address
+        )
+        cash_now = client.get_user_usdc_balance()
+        if cash_now is None:
+            raise RuntimeError("could not read the account's USDC balance")
+        trades = performance.closed_trades(fills, funding, perp_coins)
+        index = performance.closed_trades_index(
+            trades,
+            performance.realized_cash(fills, funding, perp_coins),
+            flows,
+            cash_now,
+            start,
+            int(time.time() * 1000),
+        )
+        # Drawdown: the whole account's equity, open positions included.
+        equity_now = client.get_user_account_equity()
+        if equity_now is None:
+            raise RuntimeError("could not read the account's equity")
+        risk = performance.build_index(
+            performance.rebuild_equity(
+                performance.stitch(
+                    performance.portfolio_series(
+                        client.get_portfolio(), ("perpAllTime", "perpMonth", "perpWeek", "perpDay")
+                    )
+                ),
+                equity_now,
+                flows,
+            ),
+            start,
+        )
+        reports.append(performance.summarize("Perps", index, trades, risk))
+    if settings.vault_tracking_enabled:
+        details = client.get_vault_details()
+        points = performance.with_equity(
+            performance.stitch(
+                performance.portfolio_series(
+                    details.get("portfolio") or [], ("allTime", "month", "week", "day")
+                )
+            )
+        )
+        start = next(p.t for p in points if p.equity > performance.MIN_EQUITY)
+        reports.append(
+            performance.summarize("Vault", performance.build_index(points, start), None)
+        )
+    return reports
+
+
+async def _performance_report(
+    client: HyperliquidClient, weekly: bool = False
+) -> tuple[bytes, str, str] | None:
+    """The report PDF, its filename and a short caption (the headline
+    figures, so they read in a notification preview without opening the
+    file). None when both sides are disabled."""
+    reports = await asyncio.to_thread(_performance_reports, client)
+    if not reports:
+        return None
+    pdf = await asyncio.to_thread(render_report_pdf, reports)
+    title = "Weekly performance report" if weekly else "Performance report"
+    lines = [f"<b>{title}</b>"] + [
+        f"{r.title}: 7d {r.last_7d * 100:+.2f}% | 30d {r.last_30d * 100:+.2f}%"
+        for r in reports
+    ]
+    filename = f"performance-report-{datetime.now():%Y-%m-%d}.pdf"
+    return pdf, filename, "\n".join(lines)
+
+
+async def handle_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/report: the performance report PDF, here in the private chat."""
+    try:
+        result = await _performance_report(context.bot_data["client"])
+    except Exception as exc:
+        log.error("Building performance report failed: %s", exc)
+        result, error = None, f"Building the report failed: {exc}"
+    else:
+        error = "Vault and perps tracking are both disabled - nothing to report."
+    if result is None:
+        await _reply_with_retry(
+            lambda: update.message.reply_text(error, reply_markup=_bot_keyboard())
+        )
+        return
+    pdf, filename, caption = result
+    await _reply_with_retry(
+        lambda: update.message.reply_document(
+            pdf, filename=filename, caption=caption, parse_mode="HTML",
+            reply_markup=_bot_keyboard(),
+        )
+    )
+
+
+async def handle_post_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/post_report: posts the performance report to the report chat only,
+    then confirms here - the /post_account counterpart."""
+    if not settings.reports_separate:
+        await update.message.reply_text(
+            "No separate report channel is set (see /config) - use /report.",
+            reply_markup=_bot_keyboard(),
+        )
+        return
+    notifier: TelegramNotifier = context.bot_data["notifier"]
+    try:
+        result = await _performance_report(context.bot_data["client"])
+        if result is None:
+            reply = "Vault and perps tracking are both disabled - nothing to report."
+        else:
+            pdf, filename, caption = result
+            sent = await notifier.send_document(pdf, filename, caption=caption, force=True, to="report")
+            reply = "Report posted to the report channel." if sent else (
+                "Posting to the report channel timed out - it may or may not have arrived."
+            )
+    except Exception as exc:
+        log.error("Posting performance report failed: %s", exc)
+        reply = f"Posting the report failed: {exc}"
+    await _reply_with_retry(
+        lambda: update.message.reply_text(reply, reply_markup=_bot_keyboard())
+    )
+
+
+def _last_weekly_report_week() -> str | None:
+    try:
+        return json.loads(REPORT_STATE_FILE.read_text()).get("last_weekly_report")
+    except (OSError, ValueError):
+        return None
+
+
+async def _maybe_send_weekly_report(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState
+) -> None:
+    """Every Monday from 08:00 (local), once per ISO week: the performance
+    report to both chats. A failed attempt is retried after
+    WEEKLY_REPORT_RETRY_SECONDS, still only on that Monday."""
+    now = datetime.now()
+    if now.weekday() != WEEKLY_REPORT_WEEKDAY or now.hour < WEEKLY_REPORT_HOUR:
+        return
+    year, week, _ = now.isocalendar()
+    key = f"{year}-W{week:02d}"
+    if _last_weekly_report_week() == key:
+        return
+    if time.monotonic() - state.weekly_report_attempted_at < WEEKLY_REPORT_RETRY_SECONDS:
+        return
+    state.weekly_report_attempted_at = time.monotonic()
+    result = await _performance_report(client, weekly=True)
+    if result is not None:
+        pdf, filename, caption = result
+        if not await notifier.send_document(pdf, filename, caption=caption, force=True):
+            raise RuntimeError("the report wasn't delivered to any chat")
+        log.info("Weekly performance report sent")
+    REPORT_STATE_FILE.write_text(json.dumps({"last_weekly_report": key}))
+
+
 async def handle_post_account_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -1354,6 +1539,10 @@ async def poll_loop(
             except Exception as exc:
                 # Its own try, so a failure here doesn't skip the rest of the cycle
                 log.error("HYPE buy check error: %s", exc)
+            try:
+                await _maybe_send_weekly_report(client, notifier, state)
+            except Exception as exc:
+                log.error("Weekly report error: %s", exc)
             vault_active = settings.vault_tracking_enabled and not state.vault_needs_seed
             perps_active = settings.perps_tracking_enabled and not state.perps_needs_seed
 
@@ -1755,6 +1944,18 @@ async def run() -> None:
         CommandHandler(
             "post_account",
             handle_post_account_command,
+            filters=filters.Chat(int(TELEGRAM_CHAT_ID)),
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "report", handle_report_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "post_report",
+            handle_post_report_command,
             filters=filters.Chat(int(TELEGRAM_CHAT_ID)),
         )
     )

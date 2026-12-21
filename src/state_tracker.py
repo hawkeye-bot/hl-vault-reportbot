@@ -41,6 +41,9 @@ class VaultState:
     # Fill-history cursor for announcing HYPE spot buys (main.py's
     # _announce_hype_buys); set to "now" at startup so old buys aren't replayed.
     last_hype_buy_check_ms: int = 0
+    # time.monotonic() of the last weekly performance report attempt
+    # (main.py's _maybe_send_weekly_report), to space out retries.
+    weekly_report_attempted_at: float = float("-inf")
     # Set by /config's "update vault/user address" button to "vault" or
     # "user" while awaiting the next plain-text message as the new address
     # (see main.py's handle_config_reply); None the rest of the time. Also

@@ -8,3 +8,4 @@ __pycache__/
 report/cache/
 *.pdf
 performance_report.html
+report_state.json

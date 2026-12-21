@@ -17,6 +17,10 @@ TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
 LIQUIDATION_WARN_THRESHOLD = float(os.getenv("LIQUIDATION_WARN_THRESHOLD", "0.1"))
+# When the perps strategy started trading (YYYY-MM-DD, local time) - the
+# performance report's "since start" and first month begin here. Empty means
+# the first point in the history where the account held real capital.
+PERFORMANCE_START_DATE = os.getenv("PERFORMANCE_START_DATE", "").strip()
 
 
 @dataclass
