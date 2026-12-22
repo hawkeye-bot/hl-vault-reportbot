@@ -4,7 +4,7 @@ import html
 import math
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 
 
 @dataclass
@@ -700,13 +700,24 @@ def format_delisting_overview(title: str, rows: list[tuple[str, int | None, list
     return "\n".join(lines)
 
 
-def format_unstuck_episode(episode: list[list[dict]]) -> str:
-    """Table of every fill group for a coin since its first loss-realizing
-    sell (see is_loss_realizing_sell), for context on how the episode played
-    out - e.g. whether it was one trim followed by a normal profitable
-    close, or a longer string of reductions.
+UNSTUCK_EPISODE_MAX_ROWS = 6
+
+
+def format_unstuck_episode(episode: list[list[dict]], max_rows: int = UNSTUCK_EPISODE_MAX_ROWS) -> str:
+    """"Since unstuck began" section: a heading plus a table of the most
+    recent fill groups for a coin since its first loss-realizing sell (see
+    is_loss_realizing_sell), for context on how the episode played out -
+    e.g. whether it was one trim followed by a normal profitable close, or a
+    longer string of reductions.
+
+    Only the last `max_rows` groups are listed (the heading says how many of
+    how many), with a Total footer of the realized PnL across the whole
+    episode: an unstuck episode can run for many hours and dozens of fills,
+    and listing them all pushed fill messages past Telegram's 1024-char photo
+    caption limit, so every fill message failed to send.
     """
     rows = []
+    total_pnl = 0.0
     for group in episode:
         first = group[0]
         side = "Buy" if first.get("side") == "B" else "Sell"
@@ -717,12 +728,22 @@ def format_unstuck_episode(episode: list[list[dict]]) -> str:
             else 0
         )
         pnl = sum(float(f.get("closedPnl") or 0) for f in group)
-        pnl_str = f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}" if pnl else ""
-        when = datetime.fromtimestamp(first.get("time", 0) / 1000, tz=timezone.utc).strftime(
+        total_pnl += pnl
+        when = datetime.fromtimestamp(first.get("time", 0) / 1000).strftime(
             "%H:%M"
         )
-        rows.append([when, side, f"${_format_price(vwap, first.get('coin'))}", _format_price(total_sz), pnl_str])
-    return format_grid(["Time", "Side", "Price", "Size", "PnL"], rows)
+        rows.append([when, side, f"${_format_price(vwap, first.get('coin'))}", _format_price(total_sz), _signed_usd(pnl)])
+    heading = "<b>Since unstuck began</b>"
+    if len(rows) > max_rows:
+        heading = f"<b>Since unstuck began</b> (last {max_rows} of {len(rows)})"
+        rows = rows[-max_rows:]
+    footer = ["Total", "", "", "", _signed_usd(total_pnl)]
+    return f"{heading}\n{format_grid(['Time', 'Side', 'Price', 'Size', 'PnL'], rows, footer)}"
+
+
+def _signed_usd(amount: float) -> str:
+    """"+$1.23" / "-$1.23", or blank for zero (a buy realizes no PnL)."""
+    return f"{'+' if amount >= 0 else '-'}${abs(amount):,.2f}" if amount else ""
 
 
 def format_account_summary(

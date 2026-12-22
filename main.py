@@ -496,6 +496,27 @@ async def _render_account_chart(
         return None
 
 
+# Telegram caps photo captions at 1024 characters.
+TELEGRAM_CAPTION_LIMIT = 1024
+
+
+async def _send_fill(notifier: TelegramNotifier, msg: str, chart: bytes | None) -> None:
+    """Send one fill message: the chart with the text as its caption, or the
+    text alone when there's no chart or the text is over Telegram's 1024-char
+    caption limit. Never raises: a failed send used to abort the rest of the
+    poll cycle, skipping the remaining fills and the flat-position cleanup
+    after this one, so a single too-long message blocked every later fill
+    notification. The fill is already marked seen, so it isn't retried.
+    """
+    try:
+        if chart and len(msg) <= TELEGRAM_CAPTION_LIMIT:
+            await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
+        else:
+            await notifier.send(msg, force=True)
+    except Exception:
+        log.exception("Fill message failed to send")
+
+
 async def _send_status(
     client: HyperliquidClient,
     text: str,
@@ -1921,7 +1942,7 @@ async def poll_loop(
                     )
                     episode = state.unstuck_episode_fills.get(coin)
                     if episode and len(episode) > 1:
-                        msg += f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(episode)}"
+                        msg += f"\n\n{format_unstuck_episode(episode)}"
 
                     # Buy fills also get the same "Open orders" table shown in
                     # /vault/heartbeat, so it's clear what's still left in the
@@ -1944,10 +1965,7 @@ async def poll_loop(
                     )
 
                     log.info("Fill: %s", msg)
-                    if chart:
-                        await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
-                    else:
-                        await notifier.send(msg, force=True)
+                    await _send_fill(notifier, msg, chart)
 
                     if position_after_fills(group) == 0:
                         state.first_entry_price.pop(coin, None)
@@ -2037,9 +2055,7 @@ async def poll_loop(
                     )
                     account_episode = state.account_unstuck_episode_fills.get(coin)
                     if account_episode and len(account_episode) > 1:
-                        msg += (
-                            f"\n\n<b>Since unstuck began</b>\n{format_unstuck_episode(account_episode)}"
-                        )
+                        msg += f"\n\n{format_unstuck_episode(account_episode)}"
 
                     if group[0].get("side") == "B":
                         msg += (
@@ -2052,10 +2068,7 @@ async def poll_loop(
                     )
 
                     log.info("Perps fill: %s", msg)
-                    if chart:
-                        await notifier.send_photo(chart, caption=msg, force=True, caption_above=True)
-                    else:
-                        await notifier.send(msg, force=True)
+                    await _send_fill(notifier, msg, chart)
 
                     if position_after_fills(group) == 0:
                         state.account_first_entry_price.pop(coin, None)
@@ -2178,7 +2191,7 @@ async def poll_loop(
                 # as caption, same as /vault or /perps). With both tracked it
                 # stays chart-less - one photo can't cover two positions.
                 # Telegram caps captions at 1024 chars; fall back to text.
-                if len(text) > 1024 or vault_active == perps_active:
+                if len(text) > TELEGRAM_CAPTION_LIMIT or vault_active == perps_active:
                     await send_text(text)
                 elif vault_active:
                     await _send_status(
