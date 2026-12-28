@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 @dataclass
 class TrailingTp:
+    entry_price: float
     start_price: float  # the peak must get above this before trailing starts
     sell_price: float | None = None  # once started: a drop to here triggers the sell
     triggered: bool = False
@@ -46,7 +47,7 @@ def trailing_tp(
     Trailing starts once the peak is above entry * (1 + threshold), then
     sells once the low since that peak is below peak * (1 - retracement).
     """
-    result = TrailingTp(entry_price * (1 + threshold))
+    result = TrailingTp(entry_price, entry_price * (1 + threshold))
     peak = low_since_peak = 0.0
     for c in candles:
         if float(c["h"]) > peak:

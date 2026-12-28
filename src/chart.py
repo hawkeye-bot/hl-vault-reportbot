@@ -33,6 +33,7 @@ _BUY_COLOR = "#3fb950"
 _SELL_COLOR = "#f85149"
 _CURRENT_PRICE_COLOR = "#f0883e"
 _ENTRY_PRICE_COLOR = "#58a6ff"
+_TRAIL_START_COLOR = "#a371f7"
 
 
 def _fill_markers(
@@ -100,6 +101,8 @@ def render_candles(
     open_sell_prices: list[float] | None = None,
     entry_price: float | None = None,
     sell_fills: list[dict] | None = None,
+    trail_start_price: float | None = None,
+    trail_sell_price: float | None = None,
 ) -> bytes:
     """Render candles (as returned by HyperliquidClient.get_candles) to a PNG,
     with optional overlays: `buy_fills` (raw fill dicts within the candle
@@ -118,7 +121,10 @@ def render_candles(
     candle's close is always drawn as a dotted orange "Now" line, and
     `entry_price` (the position's blended average entry) as a dotted blue
     "Entry" line - both dotted rather than dashed to stay visually distinct
-    from the order lines.
+    from the order lines. `trail_start_price` (where a trailing take-profit
+    starts trailing) is a dash-dotted purple line and `trail_sell_price`
+    (where it sells once it's trailing) a dash-dotted red one: neither is an
+    order on the exchange, unlike the dashed lines.
     """
     df = pd.DataFrame(
         [
@@ -160,6 +166,14 @@ def render_candles(
         hlines_prices.append(entry_price)
         hlines_colors.append(_ENTRY_PRICE_COLOR)
         hlines_styles.append(":")
+    if trail_start_price is not None:
+        hlines_prices.append(trail_start_price)
+        hlines_colors.append(_TRAIL_START_COLOR)
+        hlines_styles.append("-.")
+    if trail_sell_price is not None:
+        hlines_prices.append(trail_sell_price)
+        hlines_colors.append(_SELL_COLOR)
+        hlines_styles.append("-.")
     hlines = (
         dict(hlines=hlines_prices, colors=hlines_colors, linestyle=hlines_styles, linewidths=1.0)
         if hlines_prices
@@ -215,6 +229,8 @@ def render_candles(
             *(open_sell_prices or []),
             *([current_price] if current_price is not None else []),
             *([entry_price] if entry_price is not None else []),
+            *([trail_start_price] if trail_start_price is not None else []),
+            *([trail_sell_price] if trail_sell_price is not None else []),
         ]
         if candle_low - nearby_span <= p <= candle_high + nearby_span
     ]
@@ -247,6 +263,10 @@ def render_candles(
         label(current_price, "Now", _CURRENT_PRICE_COLOR)
     if entry_price is not None:
         label(entry_price, "Entry", _ENTRY_PRICE_COLOR)
+    if trail_start_price is not None:
+        label(trail_start_price, "Trail start", _TRAIL_START_COLOR)
+    if trail_sell_price is not None:
+        label(trail_sell_price, "Trail sell", _SELL_COLOR)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")

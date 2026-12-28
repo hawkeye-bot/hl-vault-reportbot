@@ -329,18 +329,17 @@ def _sell_price_by_coin(orders: list[dict]) -> dict[str, float]:
 TRAILING_TP_LOOKBACK_MS = 7 * 86_400_000
 
 
-def _trailing_rows(
+def _trailing_tps(
     client: HyperliquidClient,
     positions: list[dict],
     orders: list[dict],
     account_value: float | None,
-) -> dict[str, tuple[str, str]]:
-    """Per coin, the table row with the perps bot's trailing take-profit
-    price, for positions large enough that it uses one (src/trailing.py).
-    Only fetches anything for such a position. Never raises: the row is an
-    extra, so a failed fetch just leaves it out of the message.
+) -> dict[str, trailing.TrailingTp]:
+    """Per coin, the state of the perps bot's trailing take-profit, for positions large enough that it uses one (src/trailing.py).
+    Only fetches anything for such a position. Never raises: it's an
+    extra, so a failed fetch just leaves it out of the message and chart.
     """
-    rows: dict[str, tuple[str, str]] = {}
+    tps: dict[str, trailing.TrailingTp] = {}
     try:
         open_positions = [ap.get("position", {}) for ap in positions]
         balance = (
@@ -373,13 +372,16 @@ def _trailing_rows(
             # doesn't count a high from before it.
             candles = client.get_candles_since(coin, (last_fill_ms // 60_000 + 1) * 60_000)
             candles = [c for c in candles if c["t"] > last_fill_ms]
-            tp = trailing.trailing_tp(
+            tps[coin] = trailing.trailing_tp(
                 entry_price, candles, TRAILING_TP_THRESHOLD, TRAILING_TP_RETRACEMENT
             )
-            rows[coin] = trailing_tp_row(tp, entry_price, coin)
     except Exception as exc:
         log.warning("Trailing TP price failed: %s", exc)
-    return rows
+    return tps
+
+
+def _trailing_rows(tps: dict[str, trailing.TrailingTp]) -> dict[str, tuple[str, str]]:
+    return {coin: trailing_tp_row(tp, coin) for coin, tp in tps.items()}
 
 
 REPLY_RETRY_DELAY_SECONDS = 3
@@ -516,6 +518,7 @@ async def _render_account_chart(
     orders: list[dict],
     order_numbers: dict[int, int],
     entry_price_by_coin: dict[str, float] | None = None,
+    trailing_tp: trailing.TrailingTp | None = None,
 ) -> bytes | None:
     """Chart for one of USER_ADDRESS's own direct perp positions ("Perps" -
     a separate trading bot on this account, not the vault, but running a
@@ -545,6 +548,12 @@ async def _render_account_chart(
             if o.get("coin") == coin and o.get("side") == "A"
         ]
         entry_price = (entry_price_by_coin or {}).get(coin) or None
+        # Purple line until the trailing take-profit starts, then the red one.
+        # Once triggered it's a real sell order, already drawn as "TP".
+        trail_start = trail_sell = None
+        if trailing_tp and not trailing_tp.triggered:
+            trail_sell = trailing_tp.sell_price
+            trail_start = trailing_tp.start_price if trail_sell is None else None
         return render_candles(
             candles,
             coin,
@@ -554,6 +563,8 @@ async def _render_account_chart(
             open_sell_prices,
             entry_price,
             sell_fills,
+            trail_start,
+            trail_sell,
         )
     except Exception as exc:
         log.warning("Perps chart render failed for %s: %s", coin, exc)
@@ -640,6 +651,7 @@ async def _send_account_status(
     order_numbers: dict[int, int],
     send_text,
     send_photo,
+    trailing_tps: dict[str, trailing.TrailingTp],
 ) -> None:
     """Same shape as _send_status, but for USER_ADDRESS's own direct perp
     positions ("Perps") rather than the vault's.
@@ -647,7 +659,9 @@ async def _send_account_status(
     coins = _active_coins(positions)
     entry_price_by_coin = _entry_price_by_coin(positions)
     chart = (
-        await _render_account_chart(client, coins[0], orders, order_numbers, entry_price_by_coin)
+        await _render_account_chart(
+            client, coins[0], orders, order_numbers, entry_price_by_coin, trailing_tps.get(coins[0])
+        )
         if coins
         else None
     )
@@ -656,26 +670,29 @@ async def _send_account_status(
     else:
         await send_text(text)
     for coin in coins[1:]:
-        extra = await _render_account_chart(client, coin, orders, order_numbers, entry_price_by_coin)
+        extra = await _render_account_chart(
+            client, coin, orders, order_numbers, entry_price_by_coin, trailing_tps.get(coin)
+        )
         if extra:
             await send_photo(extra, "")
 
 
 def _account_status_message(
     title: str, client: HyperliquidClient, state: VaultState
-) -> tuple[str, list[dict], list[dict]]:
+) -> tuple[str, list[dict], list[dict], dict[str, trailing.TrailingTp]]:
     account_value = client.get_user_account_equity()
     positions = client.get_user_open_positions()
     perp_coin_names = client.get_perp_coin_names()
     orders = [o for o in client.get_user_open_orders() if o.get("coin") in perp_coin_names]
     _update_account_order_numbers(client, state, perp_coin_names, orders, positions)
+    trailing_tps = _trailing_tps(client, positions, orders, account_value)
     text = (
         f"<b>{title}</b>\n"
-        f"{format_account_position_status(positions, account_value, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders), _trailing_rows(client, positions, orders, account_value))}\n\n"
+        f"{format_account_position_status(positions, account_value, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders), _trailing_rows(trailing_tps))}\n\n"
         f"<b>Open orders</b>\n"
         f"{format_open_orders(orders, state.account_first_entry_price, account_value, account_value)}"
     )
-    return text, positions, orders
+    return text, positions, orders, trailing_tps
 
 
 async def handle_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -722,7 +739,7 @@ async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAU
         return
     client: HyperliquidClient = context.bot_data["client"]
     state: VaultState = context.bot_data["state"]
-    text, positions, orders = _account_status_message("Perps Status", client, state)
+    text, positions, orders, trailing_tps = _account_status_message("Perps Status", client, state)
 
     async def send_text(t: str) -> None:
         await _reply_with_retry(
@@ -741,7 +758,8 @@ async def handle_perp_status_command(update: Update, context: ContextTypes.DEFAU
         )
 
     await _send_account_status(
-        client, text, positions, orders, state.account_order_numbers, send_text, send_photo
+        client, text, positions, orders, state.account_order_numbers, send_text, send_photo,
+        trailing_tps,
     )
 
 
@@ -1833,7 +1851,7 @@ async def _seed_perps(
     await notifier.send(
         f"<b>Perps monitor started</b>\n"
         f"{format_table([('Tracking', client.user_address)])}\n\n"
-        f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders), _trailing_rows(client, startup_account_positions, startup_account_open_orders, startup_account_value))}\n\n"
+        f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders), _trailing_rows(_trailing_tps(client, startup_account_positions, startup_account_open_orders, startup_account_value)))}\n\n"
         f"<b>Open orders</b>\n{startup_account_orders}",
         reply_markup=_bot_keyboard(),
         to="private",
@@ -2083,8 +2101,8 @@ async def poll_loop(
                     f for f in new_user_fills if f.get("hash") not in state.seen_fill_hashes
                 ]
                 unseen_user.sort(key=lambda f: f.get("time", 0))
-                account_trailing_rows = (
-                    _trailing_rows(client, account_positions, account_orders, account_value)
+                account_trailing_tps = (
+                    _trailing_tps(client, account_positions, account_orders, account_value)
                     if unseen_user
                     else {}
                 )
@@ -2117,6 +2135,15 @@ async def poll_loop(
                     if coin in state.account_unstuck_episode_fills:
                         state.account_unstuck_episode_fills[coin].append(group)
 
+                    # Only on the fill that left the position as it is now: the
+                    # trailing price belongs to the current average entry.
+                    trailing_tp = (
+                        account_trailing_tps.get(coin)
+                        if math.isclose(
+                            position_after_fills(group), account_sizes.get(coin, 0), rel_tol=1e-6
+                        )
+                        else None
+                    )
                     msg = format_fill(
                         group,
                         account_value,
@@ -2125,15 +2152,7 @@ async def poll_loop(
                         state.account_first_entry_price.get(coin),
                         stuck_hours=account_stuck_hours,
                         source="Perps",
-                        # Only on the fill that left the position as it is now:
-                        # the price belongs to the current average entry.
-                        trailing_row=(
-                            account_trailing_rows.get(coin)
-                            if math.isclose(
-                                position_after_fills(group), account_sizes.get(coin, 0), rel_tol=1e-6
-                            )
-                            else None
-                        ),
+                        trailing_row=trailing_tp_row(trailing_tp, coin) if trailing_tp else None,
                     )
                     account_episode = state.account_unstuck_episode_fills.get(coin)
                     if account_episode and len(account_episode) > 1:
@@ -2146,7 +2165,8 @@ async def poll_loop(
                         )
 
                     chart = await _render_account_chart(
-                        client, coin, account_orders, state.account_order_numbers, account_entry_price_by_coin
+                        client, coin, account_orders, state.account_order_numbers,
+                        account_entry_price_by_coin, trailing_tp,
                     )
 
                     log.info("Perps fill: %s", msg)
@@ -2208,7 +2228,7 @@ async def poll_loop(
                     and not state.account_sell_coverage_warned
                 ):
                     gap_trailing_row = _trailing_rows(
-                        client, account_positions, account_orders, account_value
+                        _trailing_tps(client, account_positions, account_orders, account_value)
                     ).get(account_gap["coin"])
                     await notifier.send(
                         f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap, gap_trailing_row)}",
@@ -2249,12 +2269,14 @@ async def poll_loop(
                         )
                         vault_pnl = pnl_glance(positions, vault_fraction)
                     perps_rows = perps_pnl = None
+                    heartbeat_trailing_tps = {}
                     if perps_active:
+                        heartbeat_trailing_tps = _trailing_tps(
+                            client, account_positions, account_orders, account_value
+                        )
                         perps_rows = summary_rows(
                             account_positions, account_orders, account_value, account_value,
-                            trailing_rows=_trailing_rows(
-                                client, account_positions, account_orders, account_value
-                            ),
+                            trailing_rows=_trailing_rows(heartbeat_trailing_tps),
                         )
                         perps_pnl = pnl_glance(account_positions)
                     # PnL of the tracked side(s) first, as one short
@@ -2290,6 +2312,7 @@ async def poll_loop(
                     await _send_account_status(
                         client, text, account_positions, account_orders,
                         state.account_order_numbers, send_text, send_photo,
+                        heartbeat_trailing_tps,
                     )
 
         except Exception as exc:

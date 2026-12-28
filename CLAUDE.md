@@ -106,7 +106,7 @@ Besides the vault, this bot also tracks a second, independent position: a separa
 
 ### Trailing take-profit (perps)
 
-Above a certain exposure the perps bot (passivbot, "grid first" setup) cancels its resting take-profit order and uses a trailing one, which isn't on the exchange until it triggers. `src/trailing.py` (pure) works out its prices from the strategy's parameters, and `main.py`'s `_trailing_rows` gathers the data and returns one table row per coin, shown in `/perps`, the startup notice, the heartbeat's PERPS section, Perps fill messages and the Perps sell order mismatch alert (which this situation sets off, since there is no resting sell order):
+Above a certain exposure the perps bot (passivbot, "grid first" setup) cancels its resting take-profit order and uses a trailing one, which isn't on the exchange until it triggers. `src/trailing.py` (pure) works out its prices from the strategy's parameters, and `main.py`'s `_trailing_tps` gathers the data per coin. `_trailing_rows` turns it into one table row per coin, shown in `/perps`, the startup notice, the heartbeat's PERPS section, Perps fill messages and the Perps sell order mismatch alert (which this situation sets off, since there is no resting sell order):
 
 - **"Trail start"**: the price the peak must get above before trailing starts, average entry * (1 + threshold).
 - **"Trail sell"**: once started, the price a drop to which makes it sell, peak * (1 - retracement). It moves up with the peak. Reads "Triggered" once the low since the peak went below it; the bot's sell order then shows up as the normal "Sell price".
@@ -114,8 +114,9 @@ Above a certain exposure the perps bot (passivbot, "grid first" setup) cancels i
 The % next to either price is its distance from the position's average entry price, not from the current price (asked for explicitly).
 
 - **When:** position cost (size * average entry) / balance (equity without unrealized PnL) / exposure limit is at least 1 + grid ratio (60.6%, so a cost of about 76% of the balance), and no resting sell orders cover the whole position (that means the bot is still on its normal take-profit).
-- **The peak counts from the last fill, not from when the position opened.** Confirmed on 28 Dec 2026: counted from the open, a PUMP position's peak would already have triggered a sell right after a DCA buy, and the bot placed none. `_trailing_rows` reads candles (1m, `get_candles_since`) from the first whole minute after the last fill.
-- **Fill messages** only get the row if the fill left the position at its current size, since the price depends on the current average entry.
+- **The peak counts from the last fill, not from when the position opened.** Confirmed on 28 Dec 2026: counted from the open, a PUMP position's peak would already have triggered a sell right after a DCA buy, and the bot placed none. `_trailing_tps` reads candles (1m, `get_candles_since`) from the first whole minute after the last fill.
+- **Perps charts** (`/perps`, heartbeat, fills) show the same price as a dash-dotted line: purple "Trail start" until trailing starts, then red "Trail sell" instead, and neither once triggered, since the real sell order is then drawn as "TP". Like the other lines, it is left out when too far from the candles (see "Charts").
+- **Fill messages** only get the row and the line if the fill left the position at its current size, since the price depends on the current average entry.
 - **Parameters** are `TRAILING_TP_*` in `src/config.py`/`.env`, a copy of the bot's live passivbot config. The report bot can't read that config, so they must be updated when it changes. `TRAILING_TP_GRID_RATIO=0` turns the rows off; a positive ratio (trailing first) isn't supported. The vault doesn't get these rows, since its strategy's parameters aren't known.
 
 ### Charts

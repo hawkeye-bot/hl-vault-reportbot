@@ -396,7 +396,7 @@ def needs_fast_heartbeat(
     return False
 
 
-def trailing_tp_row(tp, entry_price: float, coin: str) -> tuple[str, str]:
+def trailing_tp_row(tp, coin: str) -> tuple[str, str]:
     """The one table row for a trailing take-profit (src/trailing.py's
     TrailingTp): the price it starts trailing at, or once it has started,
     the price a drop to which makes it sell. The % is the distance from the
@@ -409,7 +409,7 @@ def trailing_tp_row(tp, entry_price: float, coin: str) -> tuple[str, str]:
         if tp.sell_price is None
         else ("Trail sell", tp.sell_price)
     )
-    distance = f" ({(price / entry_price - 1) * 100:+.2f}%)" if entry_price else ""
+    distance = f" ({(price / tp.entry_price - 1) * 100:+.2f}%)" if tp.entry_price else ""
     return (label, f"${_format_price(price, coin)}{distance}")
 
 
