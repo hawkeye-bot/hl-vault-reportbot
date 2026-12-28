@@ -342,11 +342,6 @@ def _trailing_tps(
     tps: dict[str, trailing.TrailingTp] = {}
     try:
         open_positions = [ap.get("position", {}) for ap in positions]
-        balance = (
-            account_value - sum(float(p.get("unrealizedPnl", 0) or 0) for p in open_positions)
-            if account_value is not None
-            else None
-        )
         fills = None
         for pos in open_positions:
             coin = pos.get("coin")
@@ -358,7 +353,7 @@ def _trailing_tps(
                 if o.get("coin") == coin and o.get("side") == "A"
             )
             if not trailing.in_trailing_zone(
-                size, entry_price, balance, resting_sell_size,
+                size, entry_price, account_value, resting_sell_size,
                 TRAILING_TP_GRID_RATIO, TRAILING_TP_EXPOSURE_LIMIT,
             ):
                 continue
@@ -969,7 +964,7 @@ def _performance_reports(client: HyperliquidClient) -> list[performance.Report]:
         flows = performance.usdc_flows(
             client.get_user_ledger_since(since), fills, perp_coins, settings.user_address
         )
-        cash_now = client.get_user_usdc_balance()
+        cash_now = client.get_user_cash_balance()
         if cash_now is None:
             raise RuntimeError("could not read the account's USDC balance")
         trades = performance.closed_trades(fills, funding, perp_coins)
@@ -1164,7 +1159,7 @@ def _hype_buy_status(client: HyperliquidClient, perp_coins: set[str]) -> hype_dc
     )
     profit, last_buy = _profit_since_last_hype_buy(client, perp_coins)
     midnight = int(datetime(now.year, now.month, now.day).timestamp() * 1000)
-    cash = client.get_user_usdc_balance() or 0.0
+    cash = client.get_user_cash_balance() or 0.0
     unrealized = sum(
         float(ap.get("position", {}).get("unrealizedPnl", 0) or 0) for ap in positions
     )

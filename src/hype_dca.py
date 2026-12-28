@@ -38,7 +38,7 @@ def available(
     the profit made since the last HYPE buy, after any loss still sitting on
     open positions (an open profit doesn't count until it's taken). Each buy
     resets the count, so whatever isn't taken out stays in the wallet for
-    good. Never more than the cash above `base` (the initial investment)."""
+    good. `cash` excludes unrealized PnL. Never more than the cash above `base` (the initial investment)."""
     open_loss = min(unrealized, 0.0)
     share = (1 - keep_share) * (profit_since_buy + open_loss)
     return max(0.0, min(share, cash + open_loss - base))

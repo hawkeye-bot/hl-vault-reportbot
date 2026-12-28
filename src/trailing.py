@@ -27,8 +27,8 @@ def in_trailing_zone(
     exposure_limit: float,
 ) -> bool:
     """True if the next close is a trailing one: the position's cost is at
-    least (1 + grid_ratio) of the exposure limit. `balance` excludes
-    unrealized PnL, as in passivbot. A resting sell order for the whole
+    least (1 + grid_ratio) of the exposure limit. `balance` includes
+    unrealized PnL: the bot's own balance does too on a unified account. A resting sell order for the whole
     position means the bot is still on its normal take-profit, whatever the
     ratio says (its balance can differ slightly from ours near the limit).
     """

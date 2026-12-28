@@ -61,7 +61,7 @@ class HyperliquidClient:
 
     def get_user_account_equity(self) -> float | None:
         """USER_ADDRESS's real equity backing its own perp trading: spot
-        USDC `total` plus the open perp positions' unrealized PnL.
+        USDC `total`.
 
         This account is in Hyperliquid's "unified account" mode, where a
         single USDC balance collateralizes both spot and every cross perp
@@ -69,22 +69,27 @@ class HyperliquidClient:
         (`user_state`'s `marginSummary.accountValue`) is "not meaningful"
         there - it only reflects the slice currently held for perp margin
         (it tracks spot USDC's `hold`), so using it as the denominator
-        inflated every Perps %-figure several times over. Spot USDC
-        `total` is the whole shared collateral pool; it's assumed not to
-        already include unrealized perp PnL (undocumented), so that's
-        added on top.
+        inflated every Perps %-figure several times over. `total` already
+        includes the open perp positions' unrealized PnL (undocumented, but
+        measured: it moves one-for-one with it), so nothing is added.
         """
+        return self.get_user_usdc_balance()
+
+    def get_user_cash_balance(self) -> float | None:
+        """USER_ADDRESS's USDC without open perp positions' unrealized PnL:
+        what's left if that PnL is ignored, so it only changes when money is
+        realized or moved."""
         usdc = self.get_user_usdc_balance()
         if usdc is None:
             return None
-        unrealized = sum(
+        return usdc - sum(
             float(ap.get("position", {}).get("unrealizedPnl", 0) or 0)
             for ap in self.get_user_open_positions()
         )
-        return usdc + unrealized
 
     def get_user_usdc_balance(self) -> float | None:
-        """USER_ADDRESS's spot USDC `total` (None if it holds no USDC entry)."""
+        """USER_ADDRESS's spot USDC `total`, which includes open perp
+        positions' unrealized PnL (None if it holds no USDC entry)."""
         usdc = next(
             (b for b in self.get_spot_balances() if b.get("coin") == "USDC"), None
         )
