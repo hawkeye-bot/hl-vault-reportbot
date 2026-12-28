@@ -290,7 +290,7 @@ class MonthRow:
     of its weeks."""
 
     label: str
-    span: str  # e.g. "4-21 Dec" for a partial month or any week, "" for a full month
+    span: str  # e.g. "4-21 Dec" for a partial month, "" for a full one; a week's is always Monday-Sunday
     ret: float
     drawdown: float
     trades: int | None
@@ -310,11 +310,15 @@ def _month_starts(a: int, b: int) -> list[datetime]:
 
 
 def _span(a: int, b: int) -> str:
-    """Days covered by [a, b), e.g. "4-21 Dec" or "7 Dec". b is exclusive
+    """Days covered by [a, b), e.g. "4-21 Dec", "28 Dec-3 Jan" or "7 Dec". b is exclusive
     (the next period's first moment when this one is complete), so step back
     1 ms to name the last day it covers."""
     da, db = datetime.fromtimestamp(a / 1000), datetime.fromtimestamp((b - 1) / 1000)
-    return f"{da.day}-{db.day} {db:%b}" if (da.month, da.day) != (db.month, db.day) else f"{db.day} {db:%b}"
+    if da.date() == db.date():
+        return f"{db.day} {db:%b}"
+    if (da.year, da.month) == (db.year, db.month):
+        return f"{da.day}-{db.day} {db:%b}"
+    return f"{da.day} {da:%b}-{db.day} {db:%b}"
 
 
 def _in_period(t: int, a: int, b: int, end: int) -> bool:
@@ -363,19 +367,24 @@ def _weeks(
     b: int,
     hype: list[tuple[int, float]] | None = None,
 ) -> list[MonthRow]:
-    """Monday-to-Sunday weeks within [a, b) (one month, already clipped to
-    the report's range), each cut at the month's edges so a month's weeks
-    cover exactly that month."""
+    """The Monday-to-Sunday weeks listed under one month ([a, b), already
+    clipped to the report's range): those whose Monday falls in it, plus,
+    for the report's first month, the week the report starts in. Always
+    whole weeks, never cut at a month's edge, so each week is listed once
+    and its figures run on into the next month. The label also names the
+    whole week, including days before the report's start or still to come."""
     rows = []
     d = datetime.fromtimestamp(a / 1000)
     monday = datetime(d.year, d.month, d.day) - timedelta(days=d.weekday())
+    if int(monday.timestamp() * 1000) < a and a > idx.start:
+        monday += timedelta(days=7)  # already listed under the previous month
     while int(monday.timestamp() * 1000) < b:
         nxt = monday + timedelta(days=7)
-        wa = max(int(monday.timestamp() * 1000), a)
-        wb = min(int(nxt.timestamp() * 1000), b)
+        ms, me = int(monday.timestamp() * 1000), int(nxt.timestamp() * 1000)
+        wa, wb = max(ms, idx.start), min(me, idx.end)
         if wb > wa:
             rows.append(
-                _row(idx, risk, trades, f"Week {monday.isocalendar()[1]}", _span(wa, wb), wa, wb, hype)
+                _row(idx, risk, trades, f"Week {monday.isocalendar()[1]}", _span(ms, me), wa, wb, hype)
             )
         monday = nxt
     return rows
