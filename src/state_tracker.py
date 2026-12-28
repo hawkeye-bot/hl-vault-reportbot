@@ -396,12 +396,31 @@ def needs_fast_heartbeat(
     return False
 
 
-def format_sell_coverage_gap(gap: dict) -> str:
+def trailing_tp_row(tp, entry_price: float, coin: str) -> tuple[str, str]:
+    """The one table row for a trailing take-profit (src/trailing.py's
+    TrailingTp): the price it starts trailing at, or once it has started,
+    the price a drop to which makes it sell. The % is the distance from the
+    position's average entry price.
+    """
+    if tp.triggered:
+        return ("Trail sell", "Triggered")
+    label, price = (
+        ("Trail start", tp.start_price)
+        if tp.sell_price is None
+        else ("Trail sell", tp.sell_price)
+    )
+    distance = f" ({(price / entry_price - 1) * 100:+.2f}%)" if entry_price else ""
+    return (label, f"${_format_price(price, coin)}{distance}")
+
+
+def format_sell_coverage_gap(gap: dict, trailing_row: tuple[str, str] | None = None) -> str:
     rows = [
         ("Symbol", _pair(gap["coin"])),
         ("Position value", f"${gap['position_value']:,.2f}"),
         ("Sell orders value", f"${gap['sell_value']:,.2f}"),
     ]
+    if trailing_row:
+        rows.append(trailing_row)
     return format_table(rows)
 
 
@@ -424,6 +443,7 @@ def format_fill(
     first_entry_price: float | None = None,
     stuck_hours: float | None = None,
     source: str | None = None,
+    trailing_row: tuple[str, str] | None = None,
 ) -> str:
     """Format one or more partial fills of the same order as a single message.
 
@@ -516,6 +536,8 @@ def format_fill(
     rows.append(("Price", f"${_format_price(vwap, coin)}"))
     if entry_price:
         rows.append(("Entry price", f"${_format_price(entry_price, coin)}"))
+    if trailing_row:
+        rows.append(trailing_row)
 
     if is_buy:
         if first_entry_price:
@@ -963,6 +985,7 @@ def format_account_position_status(
     account_value: float | None,
     sell_price_by_coin: dict[str, float] | None = None,
     pending_entry_coin: str | None = None,
+    trailing_rows: dict[str, tuple[str, str]] | None = None,
 ) -> str:
     """List open positions on USER_ADDRESS's own perp account directly (not
     the vault) - a separate trading bot on this same account, which runs a
@@ -1004,6 +1027,8 @@ def format_account_position_status(
         sell_price = sell_price_by_coin.get(coin)
         if sell_price:
             rows.append(("Sell price", f"${_format_price(sell_price, coin)}"))
+        if coin in (trailing_rows or {}):
+            rows.append(trailing_rows[coin])
         rows.append(("Current price", f"${_format_price(current_price, coin)}"))
         rows.append(("Entry price", f"${_format_price(entry_price, coin)}"))
 
@@ -1029,6 +1054,7 @@ def summary_rows(
     equity: float | None,
     exposure_base: float | None,
     fraction: float | None = 1.0,
+    trailing_rows: dict[str, tuple[str, str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Compact at-a-glance rows for one side (vault or perps) of the combined
     heartbeat - just enough to tell whether anything needs attention, with
@@ -1092,6 +1118,8 @@ def summary_rows(
         sells = sells_by_coin.get(coin)
         if sells:
             rows.append(("Sell price", f"${_format_price(min(sells), coin)}"))
+        if coin in (trailing_rows or {}):
+            rows.append(trailing_rows[coin])
         buys = buys_by_coin.get(coin, [])
         if buys:
             rows.append(("Next buy", f"${_format_price(max(buys), coin)}"))

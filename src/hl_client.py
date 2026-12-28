@@ -133,6 +133,14 @@ class HyperliquidClient:
         end = int(time.time() * 1000)
         return self.info.candles_snapshot(coin, interval, end - lookback_ms, end)
 
+    def get_candles_since(self, coin: str, start_time_ms: int) -> list[dict]:
+        """Candles from `start_time_ms` until now, at the finest interval
+        that fits Hyperliquid's 5000-candle limit."""
+        end = int(time.time() * 1000)
+        minutes = (end - start_time_ms) / 60_000
+        interval = "1m" if minutes < 4900 else "5m"
+        return self.info.candles_snapshot(coin, interval, start_time_ms, end)
+
     def get_portfolio(self) -> list:
         """Account-wide (spot + perp + vault) value/PnL/volume history per
         period (day/week/month/allTime, plus perp-only variants) - the same

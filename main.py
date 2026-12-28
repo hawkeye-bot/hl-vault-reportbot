@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 import re
 import socket
@@ -36,11 +37,15 @@ from src.config import (
     POLL_INTERVAL_SECONDS,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
+    TRAILING_TP_EXPOSURE_LIMIT,
+    TRAILING_TP_GRID_RATIO,
+    TRAILING_TP_RETRACEMENT,
+    TRAILING_TP_THRESHOLD,
     settings,
 )
 from src.chart import render_candles
 from src.hl_client import HyperliquidClient
-from src import delisting, hype_dca
+from src import delisting, hype_dca, trailing
 from src.notifier import TelegramNotifier, _in_quiet_hours
 from src.report_pdf import render as render_report_pdf
 from src.state_tracker import (
@@ -75,6 +80,7 @@ from src.state_tracker import (
     price_decimals,
     set_price_decimals,
     summary_rows,
+    trailing_tp_row,
     update_cost_basis,
 )
 
@@ -316,6 +322,64 @@ def _sell_price_by_coin(orders: list[dict]) -> dict[str, float]:
         if coin and (coin not in prices or price < prices[coin]):
             prices[coin] = price
     return prices
+
+
+# How far back to look for the last fill of a position. Passivbot falls back
+# to about the same when it finds none.
+TRAILING_TP_LOOKBACK_MS = 7 * 86_400_000
+
+
+def _trailing_rows(
+    client: HyperliquidClient,
+    positions: list[dict],
+    orders: list[dict],
+    account_value: float | None,
+) -> dict[str, tuple[str, str]]:
+    """Per coin, the table row with the perps bot's trailing take-profit
+    price, for positions large enough that it uses one (src/trailing.py).
+    Only fetches anything for such a position. Never raises: the row is an
+    extra, so a failed fetch just leaves it out of the message.
+    """
+    rows: dict[str, tuple[str, str]] = {}
+    try:
+        open_positions = [ap.get("position", {}) for ap in positions]
+        balance = (
+            account_value - sum(float(p.get("unrealizedPnl", 0) or 0) for p in open_positions)
+            if account_value is not None
+            else None
+        )
+        fills = None
+        for pos in open_positions:
+            coin = pos.get("coin")
+            size = float(pos.get("szi", 0) or 0)
+            entry_price = float(pos.get("entryPx", 0) or 0)
+            resting_sell_size = sum(
+                float(o.get("sz", 0) or 0)
+                for o in orders
+                if o.get("coin") == coin and o.get("side") == "A"
+            )
+            if not trailing.in_trailing_zone(
+                size, entry_price, balance, resting_sell_size,
+                TRAILING_TP_GRID_RATIO, TRAILING_TP_EXPOSURE_LIMIT,
+            ):
+                continue
+            lookback_start = int(time.time() * 1000) - TRAILING_TP_LOOKBACK_MS
+            if fills is None:
+                fills = client.get_user_fills_paginated(lookback_start)
+            last_fill_ms = max(
+                (f["time"] for f in fills if f.get("coin") == coin), default=lookback_start
+            )
+            # From the next whole minute, so the candle the fill happened in
+            # doesn't count a high from before it.
+            candles = client.get_candles_since(coin, (last_fill_ms // 60_000 + 1) * 60_000)
+            candles = [c for c in candles if c["t"] > last_fill_ms]
+            tp = trailing.trailing_tp(
+                entry_price, candles, TRAILING_TP_THRESHOLD, TRAILING_TP_RETRACEMENT
+            )
+            rows[coin] = trailing_tp_row(tp, entry_price, coin)
+    except Exception as exc:
+        log.warning("Trailing TP price failed: %s", exc)
+    return rows
 
 
 REPLY_RETRY_DELAY_SECONDS = 3
@@ -607,7 +671,7 @@ def _account_status_message(
     _update_account_order_numbers(client, state, perp_coin_names, orders, positions)
     text = (
         f"<b>{title}</b>\n"
-        f"{format_account_position_status(positions, account_value, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders))}\n\n"
+        f"{format_account_position_status(positions, account_value, _sell_price_by_coin(orders), _pending_entry_coin(positions, orders), _trailing_rows(client, positions, orders, account_value))}\n\n"
         f"<b>Open orders</b>\n"
         f"{format_open_orders(orders, state.account_first_entry_price, account_value, account_value)}"
     )
@@ -1769,7 +1833,7 @@ async def _seed_perps(
     await notifier.send(
         f"<b>Perps monitor started</b>\n"
         f"{format_table([('Tracking', client.user_address)])}\n\n"
-        f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders))}\n\n"
+        f"{format_account_position_status(startup_account_positions, startup_account_value, _sell_price_by_coin(startup_account_open_orders), _pending_entry_coin(startup_account_positions, startup_account_open_orders), _trailing_rows(client, startup_account_positions, startup_account_open_orders, startup_account_value))}\n\n"
         f"<b>Open orders</b>\n{startup_account_orders}",
         reply_markup=_bot_keyboard(),
         to="private",
@@ -2019,6 +2083,15 @@ async def poll_loop(
                     f for f in new_user_fills if f.get("hash") not in state.seen_fill_hashes
                 ]
                 unseen_user.sort(key=lambda f: f.get("time", 0))
+                account_trailing_rows = (
+                    _trailing_rows(client, account_positions, account_orders, account_value)
+                    if unseen_user
+                    else {}
+                )
+                account_sizes = {
+                    ap["position"]["coin"]: float(ap["position"].get("szi", 0) or 0)
+                    for ap in account_positions
+                }
                 for group in group_fills_by_order(unseen_user):
                     for fill in group:
                         state.seen_fill_hashes.add(fill.get("hash"))
@@ -2052,6 +2125,15 @@ async def poll_loop(
                         state.account_first_entry_price.get(coin),
                         stuck_hours=account_stuck_hours,
                         source="Perps",
+                        # Only on the fill that left the position as it is now:
+                        # the price belongs to the current average entry.
+                        trailing_row=(
+                            account_trailing_rows.get(coin)
+                            if math.isclose(
+                                position_after_fills(group), account_sizes.get(coin, 0), rel_tol=1e-6
+                            )
+                            else None
+                        ),
                     )
                     account_episode = state.account_unstuck_episode_fills.get(coin)
                     if account_episode and len(account_episode) > 1:
@@ -2125,8 +2207,11 @@ async def poll_loop(
                     and state.account_sell_coverage_gap_streak >= SELL_COVERAGE_GAP_STREAK_THRESHOLD
                     and not state.account_sell_coverage_warned
                 ):
+                    gap_trailing_row = _trailing_rows(
+                        client, account_positions, account_orders, account_value
+                    ).get(account_gap["coin"])
                     await notifier.send(
-                        f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap)}",
+                        f"🚨 <b>Perps Sell order mismatch</b>\n{format_sell_coverage_gap(account_gap, gap_trailing_row)}",
                         force=True,
                     )
                     state.account_sell_coverage_warned = True
@@ -2166,7 +2251,10 @@ async def poll_loop(
                     perps_rows = perps_pnl = None
                     if perps_active:
                         perps_rows = summary_rows(
-                            account_positions, account_orders, account_value, account_value
+                            account_positions, account_orders, account_value, account_value,
+                            trailing_rows=_trailing_rows(
+                                client, account_positions, account_orders, account_value
+                            ),
                         )
                         perps_pnl = pnl_glance(account_positions)
                     # PnL of the tracked side(s) first, as one short

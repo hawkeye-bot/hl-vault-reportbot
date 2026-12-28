@@ -38,6 +38,15 @@ HYPE_DCA_BASE_AMOUNT = float(os.getenv("HYPE_DCA_BASE_AMOUNT", "10"))
 HYPE_DCA_FALLBACK_HOUR = int(os.getenv("HYPE_DCA_FALLBACK_HOUR", "18"))
 HYPE_DCA_MAX_DRAWDOWN = float(os.getenv("HYPE_DCA_MAX_DRAWDOWN", "0.005"))
 
+# The perps bot's trailing take-profit (src/trailing.py). These mirror its live
+# passivbot config and must be updated along with it: close_trailing_grid_ratio
+# (0 turns the trailing TP rows off), total_wallet_exposure_limit / n_positions,
+# close_trailing_threshold_pct and close_trailing_retracement_pct.
+TRAILING_TP_GRID_RATIO = float(os.getenv("TRAILING_TP_GRID_RATIO", "-0.394"))
+TRAILING_TP_EXPOSURE_LIMIT = float(os.getenv("TRAILING_TP_EXPOSURE_LIMIT", "1.25"))
+TRAILING_TP_THRESHOLD = float(os.getenv("TRAILING_TP_THRESHOLD", "0.03"))
+TRAILING_TP_RETRACEMENT = float(os.getenv("TRAILING_TP_RETRACEMENT", "0.033"))
+
 
 @dataclass
 class Settings:

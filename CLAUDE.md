@@ -35,7 +35,7 @@ Quiet hours (23:00–06:00 local time by default, `QUIET_HOURS_START`/`QUIET_HOU
 
 ## Architecture
 
-Five modules, each with one job:
+The core modules, each with one job:
 
 - **`src/hl_client.py`** — `HyperliquidClient` wraps the `hyperliquid` SDK's `Info` endpoint (mainnet, no websocket). All reads (margin summary, positions, fills, open orders, vault details, candles) go through here.
 - **`src/state_tracker.py`** — pure functions and the `VaultState` dataclass. No I/O. This is where almost all logic lives: fill grouping, sell-coverage-gap detection, and every `format_*` function that turns raw API dicts into the monospace `<pre>` tables sent to Telegram. Edit here for message-content changes.
@@ -103,6 +103,20 @@ Besides the vault, this bot also tracks a second, independent position: a separa
 - Heartbeat: the one exception to the separate-messages rule - a single combined summary with a VAULT and a PERPS section (see poll loop step 4), since it's a quick status check rather than detail about either position.
 - `/vault` (vault) and the new `/perps` (this account's perps) are two separate commands/reply-keyboard buttons since requesting one shouldn't require reading about the other. `_account_status_message`/`_send_account_status` (`main.py`) are `_status_message`/`_send_status`'s counterparts, fetching/updating this account's own orders and order numbers the same way.
 - Charts: `_render_account_chart` is `_render_chart`'s counterpart - identical fills + resting-order-lines + entry-price overlay (see "Charts" below), just sourced from this account's own fills (`get_user_fills_since`) and orders/order-numbers rather than the vault's.
+
+### Trailing take-profit (perps)
+
+Above a certain exposure the perps bot (passivbot, "grid first" setup) cancels its resting take-profit order and uses a trailing one, which isn't on the exchange until it triggers. `src/trailing.py` (pure) works out its prices from the strategy's parameters, and `main.py`'s `_trailing_rows` gathers the data and returns one table row per coin, shown in `/perps`, the startup notice, the heartbeat's PERPS section, Perps fill messages and the Perps sell order mismatch alert (which this situation sets off, since there is no resting sell order):
+
+- **"Trail start"**: the price the peak must get above before trailing starts, average entry * (1 + threshold).
+- **"Trail sell"**: once started, the price a drop to which makes it sell, peak * (1 - retracement). It moves up with the peak. Reads "Triggered" once the low since the peak went below it; the bot's sell order then shows up as the normal "Sell price".
+
+The % next to either price is its distance from the position's average entry price, not from the current price (asked for explicitly).
+
+- **When:** position cost (size * average entry) / balance (equity without unrealized PnL) / exposure limit is at least 1 + grid ratio (60.6%, so a cost of about 76% of the balance), and no resting sell orders cover the whole position (that means the bot is still on its normal take-profit).
+- **The peak counts from the last fill, not from when the position opened.** Confirmed on 28 Dec 2026: counted from the open, a PUMP position's peak would already have triggered a sell right after a DCA buy, and the bot placed none. `_trailing_rows` reads candles (1m, `get_candles_since`) from the first whole minute after the last fill.
+- **Fill messages** only get the row if the fill left the position at its current size, since the price depends on the current average entry.
+- **Parameters** are `TRAILING_TP_*` in `src/config.py`/`.env`, a copy of the bot's live passivbot config. The report bot can't read that config, so they must be updated when it changes. `TRAILING_TP_GRID_RATIO=0` turns the rows off; a positive ratio (trailing first) isn't supported. The vault doesn't get these rows, since its strategy's parameters aren't known.
 
 ### Charts
 
