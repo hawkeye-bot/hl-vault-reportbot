@@ -27,7 +27,6 @@ from src import performance
 from src.config import (
     HYPE_DCA_BASE_AMOUNT,
     HYPE_DCA_BASE_USDC,
-    HYPE_DCA_FALLBACK_HOUR,
     HYPE_DCA_MAX_DRAWDOWN,
     HYPE_DCA_MAX_PRICE,
     HYPE_DCA_PROFIT_KEEP,
@@ -136,7 +135,6 @@ REPORT_STATE_FILE = Path(__file__).parent / "report_state.json"
 DELISTING_CHECK_SECONDS = 15 * 60  # how often announcements and perp meta are checked
 ANNOUNCEMENTS_TIMEOUT_SECONDS = 15
 HYPE_DCA_CHECK_SECONDS = 5 * 60  # how often the HYPE buy conditions are evaluated
-HYPE_DCA_MIN_ORDER_USD = 10.0  # Hyperliquid's minimum order value
 PRICE_DECIMALS_REFRESH_SECONDS = 60 * 60  # a coin's tick only shifts when its price crosses a power of 10
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
@@ -1154,8 +1152,6 @@ def _hype_buy_status(client: HyperliquidClient, perp_coins: set[str]) -> hype_dc
         equity,
         needs_fast_heartbeat(positions, orders, equity),
         HYPE_DCA_MAX_DRAWDOWN,
-        HYPE_DCA_FALLBACK_HOUR,
-        now.hour,
     )
     profit, last_buy = _profit_since_last_hype_buy(client, perp_coins)
     midnight = int(datetime(now.year, now.month, now.day).timestamp() * 1000)
@@ -1178,7 +1174,6 @@ def _hype_buy_status(client: HyperliquidClient, perp_coins: set[str]) -> hype_dc
         available=hype_dca.available(
             profit, unrealized, HYPE_DCA_PROFIT_KEEP, cash, HYPE_DCA_BASE_USDC
         ),
-        min_order=HYPE_DCA_MIN_ORDER_USD,
         max_price=HYPE_DCA_MAX_PRICE,
     )
 
@@ -1188,9 +1183,9 @@ async def _maybe_alert_hype_buy(
 ) -> None:
     """Once a day, to the private chat: a nudge to buy HYPE when every
     condition in hype_dca.Status.conditions holds - HYPE under the ladder's
-    max price and below its 24h average, the perps account flat (or from the
-    fallback hour, within the allowed drawdown and not over-extended), no
-    HYPE bought yet today, and at least a minimum order's worth available."""
+    max price and below its 24h average, the perps account flat (or
+    within the allowed drawdown and not over-extended), no
+    HYPE bought yet today, and the full ladder amount available."""
     if not HYPE_DCA_BASE_USDC or _in_quiet_hours():
         return
     if time.monotonic() - state.hype_dca_checked_at < HYPE_DCA_CHECK_SECONDS:

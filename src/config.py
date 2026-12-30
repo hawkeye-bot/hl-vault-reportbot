@@ -33,9 +33,8 @@ HYPE_DCA_PROFIT_KEEP = float(os.getenv("HYPE_DCA_PROFIT_KEEP", "0.5"))
 HYPE_DCA_MAX_PRICE = float(os.getenv("HYPE_DCA_MAX_PRICE", "95"))
 HYPE_DCA_STEP = float(os.getenv("HYPE_DCA_STEP", "10"))
 HYPE_DCA_BASE_AMOUNT = float(os.getenv("HYPE_DCA_BASE_AMOUNT", "10"))
-# With a perps position open, the alert waits until this hour (local) and
-# then only if unrealized PnL is better than -HYPE_DCA_MAX_DRAWDOWN of equity.
-HYPE_DCA_FALLBACK_HOUR = int(os.getenv("HYPE_DCA_FALLBACK_HOUR", "18"))
+# With a perps position open, the alert is only sent if unrealized PnL is
+# better than -HYPE_DCA_MAX_DRAWDOWN of equity.
 HYPE_DCA_MAX_DRAWDOWN = float(os.getenv("HYPE_DCA_MAX_DRAWDOWN", "0.005"))
 
 # The perps bot's trailing take-profit (src/trailing.py). These mirror its live

@@ -613,14 +613,13 @@ def format_hype_buy(fills: list[dict], usdc_after: float | None = None) -> str:
 def format_hype_buy_alert(status, keep_share: float) -> str:
     """The HYPE buy message, from a hype_dca.Status - the same for the daily
     alert (main.py's _maybe_alert_hype_buy) and the /hype reply. Leads with
-    today's buy - the ladder amount, capped at what the profit split allows
-    (`status.available`), never more than the ladder - then whether now is a
+    today's buy - always the full ladder amount, never less when the profit
+    split (`status.available`) doesn't cover it - then whether now is a
     good moment and which conditions hold, then the detail: the ladder, the
     timing context and the profit made since the last HYPE buy, less any
     open loss. The split
-    figures themselves aren't shown (asked for: not relevant); only the
-    "(capped)" title mark reveals when they limit the buy. `keep_share` is
-    unused since then."""
+    figures themselves aren't shown (asked for: not relevant), except in the
+    checklist when they fall short. `keep_share` is unused since then."""
     s = status
     since = datetime.fromtimestamp(s.last_buy_ms / 1000)
     lo, hi = s.band
@@ -637,17 +636,14 @@ def format_hype_buy_alert(status, keep_share: float) -> str:
         # from (hype_dca.available).
         ("Profit since", f"{'-' if net < 0 else ''}${abs(net):,.2f}"),
     ]
-    # One title combining the day's buy (the ladder amount, capped at what
-    # the profit split allows - never more than the ladder) with whether to
+    # One title combining the day's buy (the ladder amount) with whether to
     # act on it now, so the message can't say two conflicting things.
-    amount = f"${s.buy:,.0f}" if s.buy == int(s.buy) else f"${s.buy:,.2f}"
-    capped = "" if s.buy == s.tier else " (capped)"
-    if s.buy < s.min_order:
+    if not s.tier:
         title = "No HYPE buy today"
     elif s.ready:
-        title = f"Buy {amount} HYPE now{capped}"
+        title = f"Buy ${s.tier:,.0f} HYPE now"
     else:
-        title = f"Wait: {amount} HYPE today{capped}"
+        title = f"Wait: ${s.tier:,.0f} HYPE today"
     checks = "\n".join(f"{'✅' if ok else '❌'} {label}" for ok, label in s.conditions)
     return (
         f"<b>{title}</b>\n{checks}\n"

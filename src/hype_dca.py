@@ -49,7 +49,7 @@ class PerpsCheck:
     ok: bool
     flat: bool
     reason: str  # short status for the alert, e.g. "flat" or "ONDO -$15.96 (-0.10%)"
-    blocked: str = ""  # why it isn't ok yet, e.g. "position open, waits until 18:00"
+    blocked: str = ""  # why it isn't ok yet, e.g. "open loss beyond -0.5%"
 
 
 def check_perps(
@@ -57,13 +57,11 @@ def check_perps(
     equity: float | None,
     over_extended: bool,
     max_drawdown: float,
-    fallback_hour: int,
-    hour: int,
 ) -> PerpsCheck:
     """Whether the perps account is in a good state to take USDC out.
-    Flat is always fine. With a position open, only from `fallback_hour`
-    on, and only if its unrealized loss is within `max_drawdown` of equity
-    and the ladder isn't over-extended (see state_tracker.needs_fast_heartbeat)."""
+    Flat is always fine. With a position open, only if its unrealized loss
+    is within `max_drawdown` of equity and the ladder isn't over-extended
+    (see state_tracker.needs_fast_heartbeat)."""
     open_positions = [
         ap["position"] for ap in positions if float(ap.get("position", {}).get("szi", 0) or 0) != 0
     ]
@@ -78,8 +76,6 @@ def check_perps(
         blocked = "position over-extended (no buy orders left)"
     elif pct < -max_drawdown:
         blocked = f"open loss beyond -{max_drawdown * 100:g}%"
-    elif hour < fallback_hour:
-        blocked = f"position open, waits until {fallback_hour}:00 or flat"
     else:
         blocked = ""
     return PerpsCheck(not blocked, False, reason, blocked)
@@ -112,12 +108,7 @@ class Status:
     open_loss: float  # <= 0
     last_buy_ms: int
     available: float
-    min_order: float
     max_price: float
-
-    @property
-    def buy(self) -> float:
-        return min(self.tier, self.available)
 
     @property
     def conditions(self) -> list[tuple[bool, str]]:
@@ -126,16 +117,15 @@ class Status:
             (self.price < self.avg, "HYPE below its 24h average"),
             (self.perps.ok, "Perps " + ("flat" if self.perps.flat else self.perps.blocked or "within limits")),
             (not self.bought_today, "No HYPE bought yet today"),
-            (self.buy >= self.min_order, self._take_out_label()),
+            (self.available >= self.tier, self._take_out_label()),
         ]
 
     def _take_out_label(self) -> str:
-        """Today's buy (the ladder level, or less when the profit split caps
-        it), with the minimum order named when it falls short of that."""
-        amount = f"${self.buy:,.0f}" if self.buy == int(self.buy) else f"${self.buy:,.2f}"
-        if self.buy < self.min_order:
-            return f"{amount} available to take out (min ${self.min_order:,.0f})"
-        return f"{amount} available to take out" + ("" if self.buy == self.tier else " (capped)")
+        """Whether the profit split covers the full ladder amount - a buy is
+        never made smaller to fit."""
+        if self.available < self.tier:
+            return f"${self.available:,.2f} of ${self.tier:,.0f} available to take out"
+        return f"${self.tier:,.0f} available to take out"
 
     @property
     def ready(self) -> bool:
