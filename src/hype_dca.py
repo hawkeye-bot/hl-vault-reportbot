@@ -48,8 +48,8 @@ def available(
 class PerpsCheck:
     ok: bool
     flat: bool
-    reason: str  # short status for the alert, e.g. "flat" or "ONDO -$15.96 (-0.10%)"
-    blocked: str = ""  # why it isn't ok yet, e.g. "open loss beyond -0.5%"
+    reason: str  # short status for the alert, e.g. "flat" or "ONDO -$15.96 (-0.11%)"
+    blocked: str = ""  # why it isn't ok yet, e.g. "open loss beyond -0.1%"
 
 
 def check_perps(

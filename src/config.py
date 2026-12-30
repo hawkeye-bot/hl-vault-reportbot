@@ -35,7 +35,7 @@ HYPE_DCA_STEP = float(os.getenv("HYPE_DCA_STEP", "10"))
 HYPE_DCA_BASE_AMOUNT = float(os.getenv("HYPE_DCA_BASE_AMOUNT", "10"))
 # With a perps position open, the alert is only sent if unrealized PnL is
 # better than -HYPE_DCA_MAX_DRAWDOWN of equity.
-HYPE_DCA_MAX_DRAWDOWN = float(os.getenv("HYPE_DCA_MAX_DRAWDOWN", "0.005"))
+HYPE_DCA_MAX_DRAWDOWN = float(os.getenv("HYPE_DCA_MAX_DRAWDOWN", "0.001"))
 
 # The perps bot's trailing take-profit (src/trailing.py). These mirror its live
 # passivbot config and must be updated along with it: close_trailing_grid_ratio
