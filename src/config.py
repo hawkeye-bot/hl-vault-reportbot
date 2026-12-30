@@ -46,6 +46,15 @@ TRAILING_TP_EXPOSURE_LIMIT = float(os.getenv("TRAILING_TP_EXPOSURE_LIMIT", "1.25
 TRAILING_TP_THRESHOLD = float(os.getenv("TRAILING_TP_THRESHOLD", "0.03"))
 TRAILING_TP_RETRACEMENT = float(os.getenv("TRAILING_TP_RETRACEMENT", "0.033"))
 
+# Page holding the perps bot's passivbot config, as raw text with the JSON in
+# <pre> tags (a MediaWiki page with action=raw). Its live.approved_coins are
+# the coins the delisting and news watches cover. Empty: every coin ever traded.
+APPROVED_COINS_URL = os.getenv("APPROVED_COINS_URL", "").strip()
+
+# Claude model that judges a coin's news (src/ai_news.py), run through Claude
+# Code on the owner's subscription. Empty turns it off: keyword filter only.
+AI_NEWS_MODEL = os.getenv("AI_NEWS_MODEL", "opus").strip()
+
 
 @dataclass
 class Settings:

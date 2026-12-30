@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import math
 import os
@@ -7,7 +8,8 @@ import socket
 import sys
 import json
 import time
-from datetime import datetime
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -25,6 +27,8 @@ from telegram.ext import (
 
 from src import performance
 from src.config import (
+    AI_NEWS_MODEL,
+    APPROVED_COINS_URL,
     HYPE_DCA_BASE_AMOUNT,
     HYPE_DCA_BASE_USDC,
     HYPE_DCA_MAX_DRAWDOWN,
@@ -44,7 +48,7 @@ from src.config import (
 )
 from src.chart import render_candles
 from src.hl_client import HyperliquidClient
-from src import delisting, hype_dca, trailing
+from src import ai_news, coin_list, danger, delisting, hype_dca, news, trailing
 from src.notifier import TelegramNotifier, _in_quiet_hours
 from src.report_pdf import render as render_report_pdf
 from src.state_tracker import (
@@ -55,6 +59,10 @@ from src.state_tracker import (
     find_position_open_price,
     find_sell_coverage_gap,
     format_account_position_status,
+    format_coin_news,
+    format_danger_alert,
+    format_danger_headlines,
+    format_watchlist_alert,
     format_fill,
     format_hype_buy,
     format_delisting_alert,
@@ -96,7 +104,7 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
     """The persistent reply keyboard: live status (/vault, /perps, /hype),
     then /account and /report each with its channel-posting counterpart
     (/post_account, /post_report - only while a report chat is set) to its
-    right, then /delisting and /config. /vault and /perps
+    right, then /news, /delisting and /config. /vault and /perps
     only appear while their tracking is enabled and /hype while the HYPE
     buy alert is configured. Built fresh for every message, since these can
     change at runtime."""
@@ -114,7 +122,7 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
         status_row,
         ["/account"] + (["/post_account"] if post else []),
         ["/report"] + (["/post_report"] if post else []),
-        ["/delisting", "/config"],
+        ["/news", "/delisting", "/config"],
     ]
     return ReplyKeyboardMarkup([r for r in rows if r], resize_keyboard=True, is_persistent=True)
 
@@ -134,6 +142,29 @@ WEEKLY_REPORT_RETRY_SECONDS = 15 * 60  # after a failed attempt
 REPORT_STATE_FILE = Path(__file__).parent / "report_state.json"
 DELISTING_CHECK_SECONDS = 15 * 60  # how often announcements and perp meta are checked
 ANNOUNCEMENTS_TIMEOUT_SECONDS = 15
+NEWS_TIMEOUT_SECONDS = 15
+NEWS_MAX_ITEMS = 5  # headlines per coin in /news
+NEWS_MAX_AGE = timedelta(days=7)  # older news isn't shown anywhere
+COIN_LIST_TIMEOUT_SECONDS = 15
+NEWS_REFRESH_SECONDS = 5 * 60  # background scan of the coins in position, for /news
+# Active danger news alert (_maybe_alert_danger_news, src/danger.py)
+DANGER_CHECK_SECONDS = 3 * 60
+DANGER_MIN_EXPOSURE = 0.62  # of equity (perps) or the whole vault's value
+DANGER_WINDOW = timedelta(minutes=15)  # headlines this close together...
+DANGER_MIN_OUTLETS = 2  # ...from this many different outlets
+# How far back a burst still counts: covers articles Google lists late, and
+# news that broke just before the position got this large.
+DANGER_LOOKBACK = timedelta(hours=1)
+DANGER_COOLDOWN = timedelta(hours=3)  # per coin; must exceed the lookback
+AI_NEWS_LOOKBACK = timedelta(hours=24)  # headlines Claude gets to see
+# Traded coins without a position: slower, and one warning per coin per week
+WATCHLIST_CHECK_SECONDS = 15 * 60
+WATCHLIST_COOLDOWN = timedelta(days=7)
+WATCHLIST_PAUSE_SECONDS = 5  # between coins, to stay under Google's rate limit
+NEWS_RATE_LIMIT_RETRY_SECONDS = 20
+NEWS_FEED_FAILURES_REPORTED = 10  # consecutive failed reads before the owner is told
+AI_NEWS_FAILURES_REPORTED = 3  # consecutive unexplained failures before the owner is told
+AI_LOGIN_CHECK_SECONDS = 24 * 60 * 60
 HYPE_DCA_CHECK_SECONDS = 5 * 60  # how often the HYPE buy conditions are evaluated
 PRICE_DECIMALS_REFRESH_SECONDS = 60 * 60  # a coin's tick only shifts when its price crosses a power of 10
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -1206,6 +1237,25 @@ async def _maybe_alert_hype_buy(
         _save_bot_state("hype_buy_alert_date", today)
 
 
+def _approved_coins(perp_coins: set[str]) -> set[str] | None:
+    """The perps bot's own coin list (APPROVED_COINS_URL), or None if it
+    isn't configured or can't be read."""
+    if not APPROVED_COINS_URL:
+        return None
+    try:
+        resp = requests.get(APPROVED_COINS_URL, timeout=COIN_LIST_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        coins, unknown = coin_list.to_perp_names(
+            coin_list.parse_approved_coins(resp.content.decode("utf-8")), perp_coins
+        )
+    except Exception as exc:
+        log.warning("Could not read the bot's coin list, using the last one: %s", exc)
+        return None
+    if unknown:
+        log.warning("Approved coins not on Hyperliquid: %s", ", ".join(sorted(unknown)))
+    return coins or None
+
+
 def _traded_coins(
     client: HyperliquidClient,
     perp_coins: set[str],
@@ -1213,10 +1263,12 @@ def _traded_coins(
     positions: list[dict],
     orders: list[dict],
 ) -> tuple[set[str], set[str], dict]:
-    """Every perp coin the trading bot has ever traded on USER_ADDRESS (its
-    coin list isn't readable, so it's derived from fills), plus anything
-    open or with resting orders now. Cached in REPORT_STATE_FILE
-    (traded_coins, traded_coins_until_ms) and topped up from new fills only.
+    """The coins the trading bot may trade: its approved coins from the wiki
+    (_approved_coins), plus anything open or with resting orders now. If the
+    wiki can't be read, the last list stands (traded_coins in
+    REPORT_STATE_FILE). Without a configured wiki page: every perp coin ever
+    traded on USER_ADDRESS, topped up from new fills since
+    traded_coins_until_ms.
     Returns all coins, the ones not seen before (all of them on the first
     run), and the state updates to save. `positions`/`orders` are the
     current ones (orders already filtered to perps), passed in since the
@@ -1225,12 +1277,19 @@ def _traded_coins(
     since = state.get("traded_coins_until_ms", 0)
     now_ms = int(time.time() * 1000)
     coins = set(known or [])
-    coins |= {f["coin"] for f in client.get_user_fills_paginated(since) if f.get("coin") in perp_coins}
+    approved = _approved_coins(perp_coins)
+    from_fills = not APPROVED_COINS_URL or (approved is None and known is None)
+    if approved is not None:
+        coins = approved
+    if from_fills:
+        coins |= {f["coin"] for f in client.get_user_fills_paginated(since) if f.get("coin") in perp_coins}
     coins |= {ap["position"]["coin"] for ap in positions if float(ap["position"].get("szi", 0) or 0)}
     coins |= {o["coin"] for o in orders}
     new = coins - set(known) if known is not None else set(coins)
     # A few minutes' overlap, so a fill reported late isn't skipped.
-    updates = {"traded_coins": sorted(coins), "traded_coins_until_ms": now_ms - 5 * 60_000}
+    updates = {"traded_coins": sorted(coins)}
+    if from_fills:
+        updates["traded_coins_until_ms"] = now_ms - 5 * 60_000
     return coins, new, updates
 
 
@@ -1259,7 +1318,9 @@ def _delisting_overview(client: HyperliquidClient, coins: set[str], title: str) 
     rows = []
     for coin in sorted(coins):
         try:
-            matches = delisting.find_matches(_fetch_announcements(coin), {coin})
+            since = (datetime.now(timezone.utc) - NEWS_MAX_AGE).isoformat()
+            posts = [p for p in _fetch_announcements(coin) if p.time >= since]
+            matches = delisting.find_matches(posts, {coin})
         except Exception as exc:
             log.warning("Could not search announcements for %s: %s", coin, exc)
             matches = []
@@ -1289,7 +1350,7 @@ def _delisting_alerts(client: HyperliquidClient, perp_coins: set[str]) -> tuple[
         title = (
             "Delisting risk overview"
             if first_run
-            else f"New coin traded: {', '.join(sorted(new_coins))} - delisting risk check"
+            else f"New on the bot's coin list: {', '.join(sorted(new_coins))} - delisting risk check"
         )
         messages.append(_delisting_overview(client, new_coins, title))
 
@@ -1356,6 +1417,437 @@ async def handle_delisting_command(update: Update, context: ContextTypes.DEFAULT
     except Exception as exc:
         log.error("Delisting overview failed: %s", exc)
         text = f"Couldn't build the delisting overview: {exc}"
+    await _reply_with_retry(
+        lambda: update.message.reply_text(
+            text, parse_mode="HTML", reply_markup=_bot_keyboard(), disable_web_page_preview=True
+        )
+    )
+
+
+def _fetch_coin_news(coin: str) -> news.CoinNews | None:
+    resp = requests.get(
+        news.page_url(coin), timeout=NEWS_TIMEOUT_SECONDS, headers={"User-Agent": "Mozilla/5.0"}
+    )
+    resp.raise_for_status()
+    return news.parse_page(resp.text)
+
+
+_coin_names: dict[str, str] = {}
+
+
+def _coin_name(coin: str) -> str:
+    """The coin's name as headlines write it, from its CryptoPanic page
+    (cached), or news.HEADLINE_NAMES. Empty if unavailable; the ticker alone
+    is then searched."""
+    if known := news.HEADLINE_NAMES.get(news.plain_ticker(coin)):
+        return known
+    if coin not in _coin_names:
+        try:
+            page = _fetch_coin_news(coin)
+        except Exception as exc:
+            log.warning("Could not look up the name of %s: %s", coin, exc)
+            return ""
+        _coin_names[coin] = danger.short_name(page.name.split(" $")[0]) if page else ""
+    return _coin_names[coin]
+
+
+def _coin_articles(
+    coin: str, lookback: timedelta, danger_terms_only: bool = False
+) -> list[danger.Article]:
+    """Google News articles naming `coin` within `lookback`, newest first.
+    `danger_terms_only` does just the search on danger.DANGER_TERMS."""
+    ticker = news.plain_ticker(coin)
+    name = _coin_name(coin)
+    who = f'("{name}" OR "{ticker}")' if name and name != ticker else f'"{ticker}"'
+    hours = math.ceil(lookback / timedelta(hours=1)) + 1
+    articles = []
+    for terms in ("", f" {danger.DANGER_TERMS}")[1 if danger_terms_only else 0 :]:
+        for attempt in range(2):
+            resp = requests.get(
+                danger.FEED_URL,
+                params={"q": f"{who} crypto{terms} when:{hours}h", "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                timeout=NEWS_TIMEOUT_SECONDS,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            if resp.status_code != 429 or attempt:
+                break
+            time.sleep(NEWS_RATE_LIMIT_RETRY_SECONDS)
+        resp.raise_for_status()
+        articles += danger.parse_feed(resp.text)
+    since = datetime.now(timezone.utc) - lookback
+    return danger.about_coin([a for a in articles if a.time >= since], ticker, name)
+
+
+def _find_danger(coin: str, articles: list[danger.Article]) -> list[tuple[danger.Article, str]]:
+    return danger.find_danger(articles, news.plain_ticker(coin), _coin_name(coin))
+
+
+def _ai_verdict(
+    coin: str, articles: list[danger.Article], keys: set[str], state: VaultState
+) -> ai_news.Verdict | None:
+    """Claude's verdict on `articles`: the last one if it already covered the
+    headlines in `keys`, else a new one. None if Claude can't be asked."""
+    judged, verdict = state.news_judged.get(coin, (set(), None))
+    if verdict is not None and keys <= judged:
+        return verdict
+    try:
+        verdict = ai_news.assess(news.plain_ticker(coin), _coin_name(coin), articles, AI_NEWS_MODEL)
+    except Exception as exc:
+        log.error("AI news check for %s failed: %s", coin, exc)
+        state.ai_news_failures += 1
+        state.ai_news_error = exc
+        return None
+    log.info("AI news check for %s: %s - %s", coin, verdict.level, verdict.reason)
+    state.ai_news_failures = 0
+    state.ai_news_error = None
+    state.news_judged[coin] = (keys, verdict)
+    return verdict
+
+
+def _judge_news(
+    coin: str, state: VaultState, watchlist: bool = False
+) -> tuple[list[tuple[danger.Article, str]], str | None] | None:
+    """Whether the news about `coin` is dangerous: None if not, else the
+    headlines to show and Claude's reason. Claude judges the last day's
+    headlines whenever there's a new one, else its last verdict stands; if it
+    can't, the keyword filter decides instead (a burst of dangerous
+    headlines, reason None). For a `watchlist` coin (no position) Claude is
+    only asked about headlines the keyword filter flags, to spare the plan's
+    usage limit."""
+    articles = _coin_articles(coin, AI_NEWS_LOOKBACK, danger_terms_only=watchlist)
+    found = _find_danger(coin, articles)
+    relevant = [a for a, _ in found] if watchlist else articles
+    if not relevant:
+        return None
+    if AI_NEWS_MODEL:
+        keys = {danger.title_key(a.title) for a in relevant}
+        verdict = _ai_verdict(coin, articles, keys, state)
+        if verdict:
+            if verdict.level != "dangerous":
+                return None
+            return found or [(a, "") for a in articles], verdict.reason
+    since = datetime.now(timezone.utc) - DANGER_LOOKBACK
+    recent = [(a, reason) for a, reason in found if a.time >= since]
+    return (recent, None) if danger.has_burst(recent, DANGER_WINDOW, DANGER_MIN_OUTLETS) else None
+
+
+def _large_positions(client: HyperliquidClient) -> list[tuple[str, str, float, list[dict], list[dict]]]:
+    """(coin, side, exposure, positions, orders) for every open position on a
+    tracked side with exposure above DANGER_MIN_EXPOSURE."""
+    sides = []
+    if settings.vault_tracking_enabled:
+        base = _vault_value(client.get_margin_summary())
+        sides.append(("Vault", client.get_open_positions(), base, client.get_open_orders))
+    if settings.perps_tracking_enabled:
+        base = client.get_user_account_equity()
+        sides.append(("Perps", client.get_user_open_positions(), base, client.get_user_open_orders))
+    large = []
+    for side, positions, base, get_orders in sides:
+        for ap in positions:
+            pos = ap.get("position", {})
+            if not base or float(pos.get("szi", 0) or 0) == 0:
+                continue
+            exposure = float(pos.get("positionValue", 0) or 0) / base
+            if exposure > DANGER_MIN_EXPOSURE:
+                large.append((pos["coin"], side, exposure, positions, get_orders()))
+    return large
+
+
+def _danger_alerts(client: HyperliquidClient, state: VaultState) -> list[tuple[str, str]]:
+    """(coin, message) for every large position with dangerous news. Within
+    DANGER_COOLDOWN of a coin's last alert it's left out, and after that it
+    needs a headline newer than that alert."""
+    alerted = _bot_state().get("danger_alerted", {})
+    alerts = []
+    for coin, side, exposure, positions, orders in _large_positions(client):
+        last = alerted.get(coin, 0)
+        if time.time() - last < DANGER_COOLDOWN.total_seconds():
+            continue
+        try:
+            judged = _judge_news(coin, state)
+        except Exception as exc:
+            log.error("Danger news for %s failed: %s", coin, exc)
+            state.news_feed_failures += 1
+            continue
+        state.news_feed_failures = 0
+        if judged and judged[0][0][0].time.timestamp() > last:
+            found, reason = judged
+            alerts.append(
+                (
+                    coin,
+                    format_danger_alert(
+                        coin, side, exposure, found, NEWS_MAX_ITEMS, positions, orders, reason
+                    ),
+                )
+            )
+    return alerts
+
+
+def _watchlist_alerts(client: HyperliquidClient, state: VaultState) -> Iterator[tuple[str, str]]:
+    """(coin, message) for every coin the perps bot trades (the delisting
+    watch's list) but has no position in, with dangerous news. A coin in
+    position is left to _danger_alerts, so it stays silent while small."""
+    saved = _bot_state()
+    alerted = saved.get("watchlist_alerted", {})
+    in_position = set(_active_coins(client.get_user_open_positions()))
+    for coin in saved.get("traded_coins", []):
+        if coin in in_position:
+            continue
+        if time.time() - alerted.get(coin, 0) < WATCHLIST_COOLDOWN.total_seconds():
+            continue
+        time.sleep(WATCHLIST_PAUSE_SECONDS)
+        try:
+            judged = _judge_news(coin, state, watchlist=True)
+        except Exception as exc:
+            log.error("Danger news for %s failed: %s", coin, exc)
+            state.news_feed_failures += 1
+            continue
+        state.news_feed_failures = 0
+        if judged:
+            yield coin, format_watchlist_alert(coin, judged[0], NEWS_MAX_ITEMS, judged[1])
+
+
+async def _send_danger_alert(notifier: TelegramNotifier, key: str, coin: str, msg: str) -> None:
+    """Send to the private chat, past quiet hours, and remember when under
+    `key` in REPORT_STATE_FILE. If it fails it's raised again next check."""
+    log.warning("Danger news alert: %s", msg)
+    try:
+        sent = await notifier.send(msg, force=True, to="private")
+    except Exception as exc:
+        log.error("Danger news alert for %s wasn't sent: %s", coin, exc)
+        return
+    if sent:
+        _save_bot_state(key, {**_bot_state().get(key, {}), coin: time.time()})
+
+
+async def _maybe_alert_danger_news(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState
+) -> None:
+    """Every DANGER_CHECK_SECONDS: warn about news that could sink a coin for
+    good while a large position is open in it."""
+    if time.monotonic() - state.danger_news_checked_at < DANGER_CHECK_SECONDS:
+        return
+    state.danger_news_checked_at = time.monotonic()
+    for coin, msg in await asyncio.to_thread(_danger_alerts, client, state):
+        await _send_danger_alert(notifier, "danger_alerted", coin, msg)
+
+
+async def _maybe_alert_watchlist_news(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState
+) -> None:
+    """Every WATCHLIST_CHECK_SECONDS: the same for the perps bot's other
+    coins, without a position."""
+    if not settings.perps_tracking_enabled:
+        return
+    if time.monotonic() - state.watchlist_checked_at < WATCHLIST_CHECK_SECONDS:
+        return
+    state.watchlist_checked_at = time.monotonic()
+    # One coin per step, so a warning goes out as soon as it's found.
+    alerts = _watchlist_alerts(client, state)
+    while (alert := await asyncio.to_thread(next, alerts, None)) is not None:
+        await _send_danger_alert(notifier, "watchlist_alerted", *alert)
+
+
+async def _run_watchlist_check(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState
+) -> None:
+    try:
+        await _maybe_alert_watchlist_news(client, notifier, state)
+    except Exception as exc:
+        log.error("Watchlist news check error: %s", exc)
+
+
+async def _report_feed_problem(notifier: TelegramNotifier, state: VaultState) -> None:
+    """Tell the private chat once when Google News stays unreadable: without
+    it neither Claude nor the keyword filter sees any news."""
+    if state.news_feed_failures == 0:
+        state.news_feed_reported = False
+    elif state.news_feed_failures >= NEWS_FEED_FAILURES_REPORTED and not state.news_feed_reported:
+        state.news_feed_reported = await notifier.send(
+            "<b>⚠️ News watch isn't working</b>\nGoogle News can't be read, so there are no danger "
+            "alerts from the news for now. It keeps trying.",
+            to="private",
+        )
+
+
+async def _report_ai_problem(notifier: TelegramNotifier, state: VaultState) -> None:
+    """Tell the private chat, once per problem, that the AI news check
+    stopped working and why, and once when it works again. A login or usage
+    limit problem is reported at once, anything else (e.g. a network hiccup)
+    only when it persists. Held during quiet hours, then sent."""
+    exc = state.ai_news_error
+    if exc is None:
+        if state.ai_news_reported and await notifier.send(
+            "<b>AI news check works again</b>", to="private"
+        ):
+            state.ai_news_reported = ""
+        return
+    if isinstance(exc, ai_news.LoginError):
+        kind, text = "login", (
+            "Claude rejects the bot's login: the token is wrong, expired or revoked. Run "
+            "<code>claude setup-token</code> on the Pi, put the new token in .env as "
+            "CLAUDE_CODE_OAUTH_TOKEN and restart the bot."
+        )
+    elif isinstance(exc, ai_news.LimitError):
+        kind, text = "limit", (
+            "Your Claude plan's usage limit is reached. It works again by itself once the limit resets."
+        )
+    elif state.ai_news_failures >= AI_NEWS_FAILURES_REPORTED:
+        kind, text = "other", "It keeps failing."
+    else:
+        return
+    if kind == state.ai_news_reported:
+        return
+    if await notifier.send(
+        f"<b>⚠️ AI news check isn't working</b>\n{text}\n"
+        f"Until then the keyword filter watches the news.\n\n<i>{html.escape(str(exc))}</i>",
+        to="private",
+    ):
+        state.ai_news_reported = kind
+
+
+async def _check_ai_login(state: VaultState) -> None:
+    """At startup, then daily (hourly while something's wrong): whether
+    Claude still answers, so an expired token shows up before it's needed."""
+    interval = 3600 if state.ai_news_error else AI_LOGIN_CHECK_SECONDS
+    if not AI_NEWS_MODEL or time.monotonic() - state.ai_login_checked_at < interval:
+        return
+    state.ai_login_checked_at = time.monotonic()
+    try:
+        await asyncio.to_thread(ai_news.check_login)
+    except Exception as exc:
+        log.error("AI login check failed: %s", exc)
+        state.ai_news_failures += 1
+        state.ai_news_error = exc
+    else:
+        log.info("AI login check: OK")
+        state.ai_news_failures = 0
+        state.ai_news_error = None
+
+
+async def _run_danger_news_check(
+    client: HyperliquidClient, notifier: TelegramNotifier, state: VaultState
+) -> None:
+    try:
+        await _maybe_alert_danger_news(client, notifier, state)
+    except Exception as exc:
+        log.error("Danger news check error: %s", exc)
+    try:
+        await _check_ai_login(state)
+        await _report_ai_problem(notifier, state)
+        await _report_feed_problem(notifier, state)
+    except Exception as exc:
+        log.error("AI login check error: %s", exc)
+
+
+def _news_check_section(coin: str, state: VaultState) -> str:
+    """/news' first part: Claude's verdict on the last 24 hours, and the
+    headlines the keyword filter flagged."""
+    articles = _coin_articles(coin, AI_NEWS_LOOKBACK)
+    found = _find_danger(coin, articles)
+    title = f"<b>{html.escape(coin)} news check, last 24 hours</b>\n"
+    flagged = format_danger_headlines(found, NEWS_MAX_ITEMS) if found else ""
+    if not articles:
+        return f"✅ {title}No news about this coin."
+    if AI_NEWS_MODEL:
+        verdict = _ai_verdict(coin, articles, {danger.title_key(a.title) for a in articles}, state)
+        if verdict is None:
+            title += "<i>The AI check isn't available, this is the keyword filter.</i>\n"
+        else:
+            icon, label = {
+                "dangerous": ("🚨", "Dangerous"),
+                "watch": ("⚠️", "Worth watching"),
+                "harmless": ("✅", "Harmless"),
+            }[verdict.level]
+            text = f"{icon} {title}{label}: {html.escape(verdict.reason)}"
+            return f"{text}\n{flagged}" if flagged and verdict.level != "harmless" else text
+    if found:
+        return f"🚨 {title}{flagged}"
+    return f"✅ {title}No headlines about hacks, delistings, insolvency or the like."
+
+
+def _coins_in_position(client: HyperliquidClient) -> list[str]:
+    """Every coin with an open position on a tracked side."""
+    coins: list[str] = []
+    if settings.vault_tracking_enabled:
+        coins += _active_coins(client.get_open_positions())
+    if settings.perps_tracking_enabled:
+        coins += _active_coins(client.get_user_open_positions())
+    return list(dict.fromkeys(coins))
+
+
+def _refresh_news(client: HyperliquidClient, state: VaultState) -> None:
+    """Scan the news of every coin in position whose last scan is older than
+    NEWS_REFRESH_SECONDS, for /news to show. If a source can't be read, the
+    previous scan is kept, with its own time."""
+    coins = _coins_in_position(client)
+    for gone in set(state.news_scanned_at) - set(coins):
+        del state.news_scanned_at[gone]
+        state.news_snapshots.pop(gone, None)
+    for coin in coins:
+        if time.monotonic() - state.news_scanned_at.get(coin, float("-inf")) < NEWS_REFRESH_SECONDS:
+            continue
+        state.news_scanned_at[coin] = time.monotonic()
+        parts, failed = [], False
+        try:
+            parts.append(_news_check_section(coin, state))
+        except Exception as exc:
+            log.error("Danger news for %s failed: %s", coin, exc)
+            parts.append(f"<b>{html.escape(coin)} news check</b>\nCouldn't read Google News.")
+            failed = True
+        try:
+            page = _fetch_coin_news(coin)
+            if page:
+                since = datetime.now(timezone.utc) - NEWS_MAX_AGE
+                page.headlines = [h for h in page.headlines if h.time >= since]
+            parts.append(format_coin_news(coin, page, NEWS_MAX_ITEMS))
+        except Exception as exc:
+            log.error("Fetching news for %s failed: %s", coin, exc)
+            parts.append(f"<b>{html.escape(coin)} news</b>\nCouldn't read CryptoPanic.")
+            failed = True
+        if not failed or coin not in state.news_snapshots:
+            state.news_snapshots[coin] = (time.time(), "\n\n".join(parts))
+
+
+async def _run_news_refresh(client: HyperliquidClient, state: VaultState) -> None:
+    try:
+        await asyncio.to_thread(_refresh_news, client, state)
+    except Exception as exc:
+        log.error("News refresh error: %s", exc)
+
+
+def _news_message(client: HyperliquidClient, state: VaultState) -> str:
+    """/news from the last background scan; only the open positions are
+    looked up now."""
+    coins = _coins_in_position(client)
+    if not coins:
+        return "There's no open position."
+    parts = []
+    for coin in coins:
+        snapshot = state.news_snapshots.get(coin)
+        if snapshot is None:
+            parts.append(
+                f"<b>{html.escape(coin)} news</b>\nThe first scan is still running, "
+                "try again in a minute."
+            )
+            continue
+        scanned, text = snapshot
+        minutes = int((time.time() - scanned) // 60)
+        age = "just now" if minutes < 1 else f"{minutes} min ago"
+        parts.append(f"{text}\n\n<i>Scanned {age}. CryptoPanic's free page runs a day or more behind.</i>")
+    return "\n\n".join(parts)
+
+
+async def handle_news_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/news: the last background scan of the news about the coin in
+    position: Claude's verdict and the latest CryptoPanic headlines."""
+    try:
+        text = await asyncio.to_thread(
+            _news_message, context.bot_data["client"], context.bot_data["state"]
+        )
+    except Exception as exc:
+        log.error("News failed: %s", exc)
+        text = "Couldn't get the open positions, try again in a moment."
     await _reply_with_retry(
         lambda: update.message.reply_text(
             text, parse_mode="HTML", reply_markup=_bot_keyboard(), disable_web_page_preview=True
@@ -1946,6 +2438,16 @@ async def poll_loop(
                 await _maybe_check_delistings(client, notifier, state, perp_coin_names)
             except Exception as exc:
                 log.error("Delisting check error: %s", exc)
+            if state.danger_news_task is None or state.danger_news_task.done():
+                state.danger_news_task = asyncio.create_task(
+                    _run_danger_news_check(client, notifier, state)
+                )
+            if state.news_refresh_task is None or state.news_refresh_task.done():
+                state.news_refresh_task = asyncio.create_task(_run_news_refresh(client, state))
+            if state.watchlist_task is None or state.watchlist_task.done():
+                state.watchlist_task = asyncio.create_task(
+                    _run_watchlist_check(client, notifier, state)
+                )
             vault_active = settings.vault_tracking_enabled and not state.vault_needs_seed
             perps_active = settings.perps_tracking_enabled and not state.perps_needs_seed
 
@@ -2372,6 +2874,11 @@ async def run() -> None:
     application.add_handler(
         CommandHandler(
             "delisting", handle_delisting_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "news", handle_news_command, filters=filters.Chat(int(TELEGRAM_CHAT_ID))
         )
     )
     application.add_handler(

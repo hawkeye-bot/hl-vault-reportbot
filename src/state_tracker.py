@@ -51,6 +51,36 @@ class VaultState:
     # time.monotonic() of the last delisting check (main.py's
     # _maybe_check_delistings), to run it every 15 minutes only.
     delisting_checked_at: float = float("-inf")
+    # time.monotonic() of the last danger news check (main.py's
+    # _maybe_alert_danger_news), to run it every few minutes only.
+    danger_news_checked_at: float = float("-inf")
+    # Same for the traded coins without a position (_watchlist_alerts).
+    watchlist_checked_at: float = float("-inf")
+    # Per coin, the headlines (danger.title_key) Claude last judged and its
+    # verdict (ai_news.Verdict), so it's only asked again for a new headline.
+    news_judged: dict[str, tuple] = field(default_factory=dict)
+    # Consecutive failed AI news checks, the last error, and the kind of
+    # problem last reported to the owner ("" = none).
+    ai_news_failures: int = 0
+    ai_news_error: Exception | None = None
+    ai_news_reported: str = ""
+    # What /news shows per coin in position: (time.time() of the scan, text).
+    # Filled in the background (main.py's _refresh_news), never by /news.
+    news_snapshots: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # time.monotonic() of the last scan attempt per coin, and its running task.
+    news_scanned_at: dict[str, float] = field(default_factory=dict)
+    news_refresh_task: object = None
+    # Consecutive failed Google News reads, and whether that was reported.
+    news_feed_failures: int = 0
+    news_feed_reported: bool = False
+    # time.monotonic() of the last daily AI login check.
+    ai_login_checked_at: float = float("-inf")
+    # The running _maybe_alert_danger_news task: it runs beside the poll loop,
+    # since an AI answer can take up to a minute.
+    danger_news_task: object = None
+    # Likewise for _maybe_alert_watchlist_news, whose round over all coins
+    # takes minutes and mustn't hold up the check on a large position.
+    watchlist_task: object = None
     # Set by /config's "update vault/user address" button to "vault" or
     # "user" while awaiting the next plain-text message as the new address
     # (see main.py's handle_config_reply); None the rest of the time. Also
@@ -716,6 +746,86 @@ def format_delisting_overview(title: str, rows: list[tuple[str, int | None, list
         lines.append("")
         lines.append(f"✅ No warning signs: {html.escape(', '.join(clean))}")
     return "\n".join(lines)
+
+
+NEWS_TITLE_MAX_CHARS = 200
+
+
+def format_coin_news(coin: str, news, max_items: int) -> str:
+    """/news: the latest headlines of one coin (src/news.py's CoinNews, None
+    if CryptoPanic doesn't know it), each with when it was posted (local
+    time) and linked to its CryptoPanic page."""
+    if news is None:
+        return f"<b>{html.escape(coin)} news</b>\nCryptoPanic has no page for this coin."
+    lines = [f"<b>{html.escape(news.name or coin)} news</b>"]
+    if not news.headlines:
+        lines.append("No messages in the last 7 days.")
+    for h in news.headlines[:max_items]:
+        title = h.title
+        if len(title) > NEWS_TITLE_MAX_CHARS:
+            title = title[: NEWS_TITLE_MAX_CHARS - 1].rstrip() + "…"
+        posted = h.time.astimezone()
+        lines.append(
+            f"\n<i>{posted.day} {posted:%b %Y, %H:%M}</i>\n"
+            f'<a href="{html.escape(h.url)}">{html.escape(title)}</a>'
+        )
+    return "\n".join(lines)
+
+
+def format_danger_headlines(found: list, max_items: int) -> str:
+    """Headlines as (article, reason) pairs, newest first, each with its time
+    (local), outlet and what the keyword filter flagged it for, if anything."""
+    lines = []
+    for a, reason in found[:max_items]:
+        posted = a.time.astimezone()
+        lines.append(
+            f"\n<i>{posted.day} {posted:%b, %H:%M} · {html.escape(a.source)}{f" · {html.escape(reason)}" if reason else ""}</i>\n"
+            f'<a href="{html.escape(a.url)}">{html.escape(a.title[:NEWS_TITLE_MAX_CHARS])}</a>'
+        )
+    if len(found) > max_items:
+        lines.append(f"\n…and {len(found) - max_items} more")
+    return "\n".join(lines)
+
+
+def format_danger_alert(
+    coin: str,
+    side: str,
+    exposure: float,
+    found: list,
+    max_items: int,
+    positions: list[dict],
+    orders: list[dict],
+    ai_reason: str | None = None,
+) -> str:
+    """Active warning: the news reports something that could sink the coin for
+    good while a position this large is open in it. `ai_reason` is Claude's
+    explanation; None if the keyword filter raised it."""
+    why = (
+        f"{html.escape(ai_reason)}\n\n<i>AI judgement of the headlines, it can be wrong.</i>"
+        if ai_reason
+        else "Several outlets report trouble (keyword filter, the AI check wasn't available)."
+    )
+    rows = [("Exposure", f"{exposure:.1%}"), *_exposure_rows(coin, positions, orders)]
+    return (
+        f"<b>🚨 {html.escape(coin)}: something may be wrong</b>\n"
+        f"{why}\nThe {side} position is large: check whether to step in.\n"
+        f"{format_danger_headlines(found, max_items)}\n\n{format_table(rows)}"
+    )
+
+
+def format_watchlist_alert(coin: str, found: list, max_items: int, ai_reason: str | None = None) -> str:
+    """Early warning: dangerous news about a coin the bot trades but has no
+    position in, so it can be taken off the bot's coin list in time."""
+    why = (
+        f"{html.escape(ai_reason)}\n\n<i>AI judgement of the headlines, it can be wrong.</i>"
+        if ai_reason
+        else "Several outlets report trouble (keyword filter, the AI check wasn't available)."
+    )
+    return (
+        f"<b>⚠️ Dangerous news: {html.escape(coin)}</b>\n{why}\n"
+        f"The bot has no position in {html.escape(coin)} now: consider removing it from the bot's "
+        f"coin list before it opens one.\n{format_danger_headlines(found, max_items)}"
+    )
 
 
 UNSTUCK_EPISODE_MAX_ROWS = 6
