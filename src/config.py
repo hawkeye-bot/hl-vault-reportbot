@@ -23,11 +23,9 @@ LIQUIDATION_WARN_THRESHOLD = float(os.getenv("LIQUIDATION_WARN_THRESHOLD", "0.1"
 PERFORMANCE_START_DATE = os.getenv("PERFORMANCE_START_DATE", "").strip()
 
 # Daily HYPE buy alert (main.py's _maybe_alert_hype_buy, src/hype_dca.py).
-# HYPE_DCA_BASE_USDC is the initial investment that's never spent; empty
+# settings.hype_base_usdc is the initial investment that's never spent; 0
 # turns the alert off. Profit since the last HYPE buy is split:
-# HYPE_DCA_PROFIT_KEEP of it stays in the wallet, the rest can buy HYPE.
-HYPE_DCA_BASE_USDC = float(os.getenv("HYPE_DCA_BASE_USDC", "0") or 0)
-HYPE_DCA_PROFIT_KEEP = float(os.getenv("HYPE_DCA_PROFIT_KEEP", "0.5"))
+# settings.hype_take_out_pct of it can buy HYPE, the rest stays in the wallet.
 # Ladder: HYPE_DCA_BASE_AMOUNT USD a day within HYPE_DCA_STEP below
 # HYPE_DCA_MAX_PRICE, doubling per further step down; nothing at or above it.
 HYPE_DCA_MAX_PRICE = float(os.getenv("HYPE_DCA_MAX_PRICE", "95"))
@@ -76,6 +74,12 @@ class Settings:
     # notice) go, e.g. a channel. Empty means TELEGRAM_CHAT_ID. Commands and
     # /config always stay in TELEGRAM_CHAT_ID.
     report_chat_id: str
+    # Share (%) of the profit since the last HYPE buy that can be taken out
+    # to buy HYPE; the rest stays in the perps wallet.
+    hype_take_out_pct: int
+    # The initial investment (USDC) that HYPE buys never dip into. Update it
+    # after adding or withdrawing funds. 0 turns the HYPE buy alert off.
+    hype_base_usdc: float
 
     @property
     def effective_report_chat_id(self) -> str:
@@ -96,4 +100,6 @@ settings = Settings(
     vault_tracking_enabled=_env_bool("VAULT_TRACKING_ENABLED", True),
     perps_tracking_enabled=_env_bool("PERPS_TRACKING_ENABLED", True),
     report_chat_id=os.getenv("TELEGRAM_REPORT_CHAT_ID", "").strip(),
+    hype_take_out_pct=int(os.getenv("HYPE_DCA_TAKE_OUT_PCT", "50")),
+    hype_base_usdc=float(os.getenv("HYPE_DCA_BASE_USDC", "0") or 0),
 )

@@ -30,10 +30,8 @@ from src.config import (
     AI_NEWS_MODEL,
     APPROVED_COINS_URL,
     HYPE_DCA_BASE_AMOUNT,
-    HYPE_DCA_BASE_USDC,
     HYPE_DCA_MAX_DRAWDOWN,
     HYPE_DCA_MAX_PRICE,
-    HYPE_DCA_PROFIT_KEEP,
     HYPE_DCA_STEP,
     LIQUIDATION_WARN_THRESHOLD,
     PERFORMANCE_START_DATE,
@@ -113,7 +111,7 @@ def _bot_keyboard() -> ReplyKeyboardMarkup:
         for cmd, shown in (
             ("/vault", settings.vault_tracking_enabled),
             ("/perps", settings.perps_tracking_enabled),
-            ("/hype", bool(HYPE_DCA_BASE_USDC)),
+            ("/hype", bool(settings.hype_base_usdc)),
         )
         if shown
     ]
@@ -1203,7 +1201,7 @@ def _hype_buy_status(client: HyperliquidClient, perp_coins: set[str]) -> hype_dc
         open_loss=min(unrealized, 0.0),
         last_buy_ms=last_buy,
         available=hype_dca.available(
-            profit, unrealized, HYPE_DCA_PROFIT_KEEP, cash, HYPE_DCA_BASE_USDC
+            profit, unrealized, settings.hype_take_out_pct / 100, cash, settings.hype_base_usdc
         ),
         max_price=HYPE_DCA_MAX_PRICE,
     )
@@ -1217,7 +1215,7 @@ async def _maybe_alert_hype_buy(
     max price and below its 24h average, the perps account flat (or
     within the allowed drawdown and not over-extended), no
     HYPE bought yet today, and the full ladder amount available."""
-    if not HYPE_DCA_BASE_USDC or _in_quiet_hours():
+    if not settings.hype_base_usdc or _in_quiet_hours():
         return
     if time.monotonic() - state.hype_dca_checked_at < HYPE_DCA_CHECK_SECONDS:
         return
@@ -1231,7 +1229,7 @@ async def _maybe_alert_hype_buy(
         return
     if not status.ready:
         return
-    msg = format_hype_buy_alert(status, HYPE_DCA_PROFIT_KEEP)
+    msg = format_hype_buy_alert(status)
     log.info("HYPE buy alert: %s", msg)
     if await notifier.send(msg, to="private"):
         _save_bot_state("hype_buy_alert_date", today)
@@ -1858,14 +1856,14 @@ async def handle_news_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def handle_hype_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/hype: the HYPE buy figures on demand - what can be taken out, today's
     ladder amount, and which of the alert's conditions hold right now."""
-    if not HYPE_DCA_BASE_USDC:
-        text = "The HYPE buy alert is off (HYPE_DCA_BASE_USDC isn't set)."
+    if not settings.hype_base_usdc:
+        text = "The HYPE buy alert is off (no initial investment set, see /config)."
     else:
         try:
             status = await asyncio.to_thread(
                 _hype_buy_status, context.bot_data["client"], context.bot_data["client"].get_perp_coin_names()
             )
-            text = format_hype_buy_alert(status, HYPE_DCA_PROFIT_KEEP)
+            text = format_hype_buy_alert(status)
         except Exception as exc:
             log.error("HYPE buy status failed: %s", exc)
             text = f"Couldn't work out the HYPE buy figures: {exc}"
@@ -1941,6 +1939,10 @@ def _config_menu_markup() -> InlineKeyboardMarkup:
             ],
             [InlineKeyboardButton("Show quiet hours", callback_data="config:show_quiet_hours")],
             [InlineKeyboardButton("Update quiet hours", callback_data="config:quiet_start")],
+            [InlineKeyboardButton("Show HYPE take-out %", callback_data="config:show_hype_pct")],
+            [InlineKeyboardButton("Update HYPE take-out %", callback_data="config:hype_pct")],
+            [InlineKeyboardButton("Show initial investment", callback_data="config:show_hype_base")],
+            [InlineKeyboardButton("Update initial investment", callback_data="config:hype_base")],
             [
                 InlineKeyboardButton(
                     f"Vault tracking: {'ON' if settings.vault_tracking_enabled else 'OFF'} (tap to "
@@ -2060,6 +2062,42 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
             parse_mode="HTML",
             reply_markup=_config_menu_markup(),
         )
+    elif action == "show_hype_pct":
+        await query.edit_message_text(
+            f"HYPE take-out: <code>{settings.hype_take_out_pct}%</code> of the profit since the last HYPE buy",
+            parse_mode="HTML",
+            reply_markup=_config_menu_markup(),
+        )
+    elif action == "hype_pct":
+        state.pending_config_update = action
+        await query.edit_message_text(
+            "Send the percentage (1-100) of the profit since the last HYPE buy that can be "
+            "taken out to buy HYPE. The rest stays in the perps wallet.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
+            ),
+        )
+    elif action == "show_hype_base":
+        current = (
+            f"<code>${settings.hype_base_usdc:,.2f}</code>"
+            if settings.hype_base_usdc
+            else "not set (HYPE buy alert is off)"
+        )
+        await query.edit_message_text(
+            f"Initial investment, never used for HYPE buys: {current}",
+            parse_mode="HTML",
+            reply_markup=_config_menu_markup(),
+        )
+    elif action == "hype_base":
+        state.pending_config_update = action
+        await query.edit_message_text(
+            "Send the new initial investment in USDC, e.g. 19100. HYPE buys never take the "
+            "wallet below it.\nSend <code>off</code> to turn the HYPE buy alert off.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Cancel", callback_data="config:cancel")]]
+            ),
+        )
     elif action in ("heartbeat", "heartbeat_fast"):
         state.pending_config_update = action
         label = "normal" if action == "heartbeat" else "fast"
@@ -2108,7 +2146,7 @@ async def handle_config_callback(update: Update, context: ContextTypes.DEFAULT_T
 async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Catches the plain-text value a user sends after tapping one of
     /config's "Update ..." buttons (vault/user address, either heartbeat
-    interval, or the quiet-hours window) - an ad-hoc pending-flag flow
+    interval, HYPE take-out %, initial investment, or the quiet-hours window) - an ad-hoc pending-flag flow
     (state.pending_config_update) rather than a full ConversationHandler,
     since this bot only ever talks to one chat and doesn't need
     general-purpose multi-step conversation tracking. Quiet hours needs two
@@ -2189,6 +2227,46 @@ async def handle_config_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
         _update_setting(context, attr, key, int(text), text)
         state.pending_config_update = None
         await update.message.reply_text(f"{key} updated.", reply_markup=_bot_keyboard())
+        return
+
+    if pending == "hype_pct":
+        number = text.removesuffix("%").strip()
+        if not re.fullmatch(r"[0-9]{1,3}", number) or not 1 <= int(number) <= 100:
+            await update.message.reply_text(
+                "That doesn't look like a valid percentage (expected a whole number from 1 to 100)."
+                " Send it again, or tap Cancel above."
+            )
+            return
+        pct = int(number)
+        _update_setting(context, "hype_take_out_pct", "HYPE_DCA_TAKE_OUT_PCT", pct, str(pct))
+        state.pending_config_update = None
+        await update.message.reply_text(
+            f"HYPE take-out updated to {pct}% of the profit.", reply_markup=_bot_keyboard()
+        )
+        return
+
+    if pending == "hype_base":
+        number = "0" if text.lower() == "off" else text.removeprefix("$").strip()
+        # Commas only as thousands separators, so "19,1" isn't read as 191.
+        if not re.fullmatch(r"([0-9]{1,9}|[0-9]{1,3}(,[0-9]{3}){1,2})(\.[0-9]{1,2})?", number) or (
+            float(number.replace(",", "")) == 0 and text.lower() != "off"
+        ):
+            await update.message.reply_text(
+                "That doesn't look like a valid amount (expected a number above 0, like 19100)."
+                " Send it again, or tap Cancel above."
+            )
+            return
+        number = number.replace(",", "")
+        amount = float(number)
+        _update_setting(context, "hype_base_usdc", "HYPE_DCA_BASE_USDC", amount, number)
+        state.pending_config_update = None
+        # The fresh keyboard gains or loses /hype with it.
+        await update.message.reply_text(
+            f"Initial investment updated to ${amount:,.2f}."
+            if amount
+            else "HYPE buy alert turned off.",
+            reply_markup=_bot_keyboard(),
+        )
         return
 
     if pending in ("quiet_start", "quiet_end"):

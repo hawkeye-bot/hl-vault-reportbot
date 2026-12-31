@@ -32,15 +32,15 @@ def tier_range(price: float, max_price: float, step: float) -> tuple[float, floa
 
 
 def available(
-    profit_since_buy: float, unrealized: float, keep_share: float, cash: float, base: float
+    profit_since_buy: float, unrealized: float, take_out_share: float, cash: float, base: float
 ) -> float:
-    """USDC that can go into HYPE now: the spend share (1 - keep_share) of
+    """USDC that can go into HYPE now: `take_out_share` (0-1) of
     the profit made since the last HYPE buy, after any loss still sitting on
     open positions (an open profit doesn't count until it's taken). Each buy
     resets the count, so whatever isn't taken out stays in the wallet for
     good. `cash` excludes unrealized PnL. Never more than the cash above `base` (the initial investment)."""
     open_loss = min(unrealized, 0.0)
-    share = (1 - keep_share) * (profit_since_buy + open_loss)
+    share = take_out_share * (profit_since_buy + open_loss)
     return max(0.0, min(share, cash + open_loss - base))
 
 
@@ -121,11 +121,11 @@ class Status:
         ]
 
     def _take_out_label(self) -> str:
-        """Whether the profit split covers the full ladder amount - a buy is
-        never made smaller to fit."""
+        """What can be taken out, next to the ladder amount if it doesn't
+        cover that in full - a buy is never made smaller to fit."""
         if self.available < self.tier:
             return f"${self.available:,.2f} of ${self.tier:,.0f} available to take out"
-        return f"${self.tier:,.0f} available to take out"
+        return f"${self.available:,.2f} available to take out"
 
     @property
     def ready(self) -> bool:

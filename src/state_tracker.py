@@ -640,16 +640,14 @@ def format_hype_buy(fills: list[dict], usdc_after: float | None = None) -> str:
     )
 
 
-def format_hype_buy_alert(status, keep_share: float) -> str:
+def format_hype_buy_alert(status) -> str:
     """The HYPE buy message, from a hype_dca.Status - the same for the daily
     alert (main.py's _maybe_alert_hype_buy) and the /hype reply. Leads with
     today's buy - always the full ladder amount, never less when the profit
     split (`status.available`) doesn't cover it - then whether now is a
     good moment and which conditions hold, then the detail: the ladder, the
     timing context and the profit made since the last HYPE buy, less any
-    open loss. The split
-    figures themselves aren't shown (asked for: not relevant), except in the
-    checklist when they fall short. `keep_share` is unused since then."""
+    open loss. What the split makes available is only in the checklist."""
     s = status
     since = datetime.fromtimestamp(s.last_buy_ms / 1000)
     lo, hi = s.band
